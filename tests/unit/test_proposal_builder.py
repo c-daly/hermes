@@ -137,6 +137,9 @@ class TestProposalBuilder:
 
         assert proposal["proposed_nodes"] == []
         assert proposal["document_embedding"] is not None
+        assert proposal["metadata"]["pipeline"]["failures"] == [
+            {"stage": "ner", "error_type": "Exception"}
+        ]
 
     async def test_pipeline_metadata_populated(self):
         from hermes.proposal_builder import ProposalBuilder

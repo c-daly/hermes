@@ -16,6 +16,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from logos_config import get_env_value
 
+from hermes.extraction_outcomes import record_extraction_failure
 from hermes.ontology_client import fetch_type_list, get_sophia_url
 
 logger = logging.getLogger(__name__)
@@ -91,6 +92,11 @@ class SpacyNERProvider:
         return self._nlp
 
     async def extract_entities(self, text: str) -> list[dict]:
+        from hermes.services import run_spacy_task
+
+        return await run_spacy_task(lambda: self._extract_entities(text))
+
+    def _extract_entities(self, text: str) -> list[dict]:
         nlp = self._get_nlp()
         doc = nlp(text)
         return [
@@ -161,7 +167,8 @@ class OpenAINERProvider:
                 max_tokens=2048,
                 metadata={"scenario": "ner_extraction"},
             )
-        except Exception:
+        except Exception as exc:
+            record_extraction_failure("ner", type(exc).__name__)
             logger.warning("OpenAI NER extraction failed, falling back to empty")
             return []
 
@@ -202,9 +209,11 @@ class OpenAINERProvider:
                 try:
                     data = json.loads(match.group(1))
                 except json.JSONDecodeError:
+                    record_extraction_failure("ner", "JSONDecodeError")
                     logger.warning("Failed to parse OpenAI NER response")
                     return []
             else:
+                record_extraction_failure("ner", "JSONDecodeError")
                 logger.warning("Failed to parse OpenAI NER response")
                 return []
 

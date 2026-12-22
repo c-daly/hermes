@@ -6,6 +6,44 @@
 
 Hermes provides language processing services: speech-to-text, text-to-speech, embeddings, NLP, and an LLM gateway. All endpoints are stateless.
 
+### Conversation delivery
+
+The `/llm` gateway reads previously published Sophia context opportunistically
+from Redis. It uses `metadata.conversation_id`, then `metadata.session_id`, then
+the request ID to identify the conversation. The provider call and its response
+retain their existing API shape.
+
+Hermes delivers the received user turn, actual provider input (including the
+context generation and injected message), and returned assistant output as
+separate correlated experiences. Background extraction produces a distinct
+graph proposal for each source turn. Failed and empty extraction outcomes are
+recorded explicitly. Raw experience delivery is independent of extraction.
+
+The service submits versioned JSON envelopes to the existing
+`sophia:proposals:pending` Redis list. A lifespan-owned FIFO worker retries a
+serialized envelope with unchanged transport and event identifiers until Redis
+acknowledges it. Orderly shutdown attempts a bounded drain and logs unresolved
+event identifiers. Hermes holds pending sends in process memory; a process crash
+before Redis accepts a send can cause a delivery gap. Sophia owns durable
+experience admission, graph processing and publication of context generations.
+
+`HERMES_EXPERIENCE_MAX_PENDING_BYTES` sets the maximum serialized pending
+delivery bytes, including the event currently awaiting acknowledgement
+(default 67108864, or 64 MiB). Accepted envelopes are retained unchanged until
+acknowledged. A raw occurrence that exceeds the remaining budget is rejected
+with HTTP 503 and its event ID. If the received user input or prepared provider
+context cannot be accepted, Hermes skips generation. A reply that cannot fit
+after generation is reported with its rejected output event ID. Rejected event
+IDs are also logged. Where capacity permits, Hermes records a delivery failure
+occurrence identifying the rejected event. `HERMES_EXPERIENCE_MAX_EXTRACTIONS` limits outstanding graph
+extractions (default 32). If that limit is reached, raw experience delivery
+continues and Hermes attempts to deliver an explicit extraction failure outcome.
+
+Provider context captures the settings applied at provider preparation. OpenAI
+reasoning requests record `max_completion_tokens` and `reasoning_effort` when
+sent, while the echo provider records only the settings it uses. The original
+overrides are retained separately under `requested_settings` for provenance.
+
 ## Quick Start
 
 ```bash

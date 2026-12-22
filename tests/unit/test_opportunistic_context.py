@@ -1,84 +1,103 @@
-"""Opportunistic, non-blocking Sophia context retrieval (#154 Stage 1).
-
-`_get_sophia_context` must:
-- return cached context if present (opportunistic), else [] on a miss,
-- NEVER make a synchronous Sophia HTTP call (no httpx.AsyncClient), and
-- enqueue the proposal for background ingestion fire-and-forget.
-"""
+"""The opportunistic Redis read remains bounded and preserves provenance."""
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+from redis.exceptions import ConnectionError
 
-from hermes import main
+from hermes.context_cache import ContextCache, ContextSnapshot
+from hermes.main import _build_context_message
+
+
+@pytest.fixture
+def cache_and_redis(monkeypatch):
+    client = SimpleNamespace(mget=AsyncMock(), lpush=AsyncMock(), aclose=AsyncMock())
+    monkeypatch.setattr("hermes.context_cache.redis.from_url", lambda *a, **kw: client)
+    cache = ContextCache(SimpleNamespace(url="redis://unused"), read_timeout=0.01)
+    return cache, client
 
 
 @pytest.mark.asyncio
-class TestOpportunisticContext:
-    async def _run(self, monkeypatch, cached):
-        cache = MagicMock()
-        cache.available = True
-        cache.get_context.return_value = cached
-        monkeypatch.setattr(main, "_get_context_cache", lambda: cache)
+async def test_context_and_generation_read_in_one_operation(cache_and_redis):
+    cache, redis = cache_and_redis
+    items = [
+        {
+            "name": "bird",
+            "type": "concept",
+            "properties": {"source": "hermes", "confidence": 0.3},
+            "derivation": "inferred",
+        }
+    ]
+    redis.mget.return_value = [json.dumps(items).encode(), b"generation-1"]
+    assert await cache.read_context("conversation") == ContextSnapshot(
+        items, "generation-1", "hit"
+    )
+    redis.mget.assert_awaited_once_with(
+        ["sophia:context:conversation", "sophia:context-generation:conversation"]
+    )
+    message = _build_context_message(items)
+    assert message["role"] == "system"
+    assert "bird (concept)" in message["content"]
+    assert "source=hermes" in message["content"]
+    assert "derivation=inferred" in message["content"]
+    assert "confidence=0.3" in message["content"]
 
-        # A synchronous Sophia call would instantiate httpx.AsyncClient; assert it never does.
-        sync_client = MagicMock()
-        monkeypatch.setattr(main.httpx, "AsyncClient", sync_client)
 
-        build = AsyncMock(
-            return_value={
-                "proposal_id": "p",
-                "source_service": "hermes",
-                "proposed_nodes": [],
-                "proposed_edges": [],
-            }
-        )
-        monkeypatch.setattr(main._proposal_builder, "build", build)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        ([None, None], ContextSnapshot()),
+        ([b"[]", b"new"], ContextSnapshot([], "new", "hit")),
+        ([b"{}", b"bad"], ContextSnapshot(status="unavailable")),
+        ([b"[1]", None], ContextSnapshot(status="unavailable")),
+        ([b"not json", None], ContextSnapshot(status="unavailable")),
+    ],
+)
+async def test_misses_empty_and_invalid_context(cache_and_redis, values, expected):
+    cache, redis = cache_and_redis
+    redis.mget.return_value = values
+    assert await cache.read_context("conversation") == expected
 
-        result = await main._get_sophia_context(
-            "hello", "req-1", {"conversation_id": "c1"}
-        )
-        # Deterministically drain the fire-and-forget background task(s)
-        # instead of relying on event-loop scheduling.
-        await asyncio.gather(*list(main._background_tasks))
-        return result, cache, sync_client, build
 
-    async def test_cache_hit_returns_cached_no_sync_call(self, monkeypatch):
-        cached = [{"node_uuid": "u1", "name": "x"}]
-        result, cache, sync_client, build = await self._run(monkeypatch, cached)
-        assert result == cached
-        assert sync_client.call_count == 0, "must not make a synchronous Sophia call"
-        cache.enqueue_proposal.assert_called_once()
+@pytest.mark.asyncio
+async def test_context_read_recovers_after_outage(cache_and_redis):
+    cache, redis = cache_and_redis
+    redis.mget.side_effect = [ConnectionError(), [b'[{"name":"recovered"}]', b"gen"]]
+    assert (await cache.read_context("c")).status == "unavailable"
+    snapshot = await cache.read_context("c")
+    assert snapshot.items == [{"name": "recovered"}]
+    assert snapshot.generation == "gen"
 
-    async def test_cache_miss_returns_empty_no_sync_call(self, monkeypatch):
-        result, cache, sync_client, build = await self._run(monkeypatch, [])
-        assert result == []
-        assert sync_client.call_count == 0, "must not make a synchronous Sophia call"
-        cache.enqueue_proposal.assert_called_once()
 
-    async def test_cache_unavailable_returns_empty_no_enqueue(self, monkeypatch):
-        cache = MagicMock()
-        cache.available = False
-        monkeypatch.setattr(main, "_get_context_cache", lambda: cache)
-        sync_client = MagicMock()
-        monkeypatch.setattr(main.httpx, "AsyncClient", sync_client)
+@pytest.mark.asyncio
+async def test_stalled_cache_read_does_not_wait_on_redis(cache_and_redis):
+    cache, redis = cache_and_redis
+    cancelled = asyncio.Event()
 
-        result = await main._get_sophia_context(
-            "hello", "req-1", {"conversation_id": "c1"}
-        )
-        assert result == []
-        assert sync_client.call_count == 0, "must not make a synchronous Sophia call"
-        cache.get_context.assert_not_called()
-        cache.enqueue_proposal.assert_not_called()
+    async def blocked_read(*args):
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
 
-    async def test_cache_none_returns_empty_no_enqueue(self, monkeypatch):
-        monkeypatch.setattr(main, "_get_context_cache", lambda: None)
-        sync_client = MagicMock()
-        monkeypatch.setattr(main.httpx, "AsyncClient", sync_client)
+    redis.mget.side_effect = blocked_read
+    snapshot = await asyncio.wait_for(cache.read_context("c"), timeout=0.2)
+    assert snapshot.status == "unavailable"
+    assert cancelled.is_set()
 
-        result = await main._get_sophia_context(
-            "hello", "req-1", {"conversation_id": "c1"}
-        )
-        assert result == []
-        assert sync_client.call_count == 0, "must not make a synchronous Sophia call"
+
+@pytest.mark.asyncio
+async def test_queue_write_preserves_serialized_envelope_and_propagates_failure(
+    cache_and_redis,
+):
+    cache, redis = cache_and_redis
+    redis.lpush.side_effect = [ConnectionError(), 1]
+    with pytest.raises(ConnectionError):
+        await cache.send('{"id":"same"}')
+    assert await cache.send('{"id":"same"}') == 1
+    for call in redis.lpush.await_args_list:
+        assert call.args == ("sophia:proposals:pending", '{"id":"same"}')

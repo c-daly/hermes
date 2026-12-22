@@ -16,6 +16,7 @@ import re
 from typing import Any
 
 
+from hermes.extraction_outcomes import record_extraction_failure
 from hermes.ner_provider import OpenAINERProvider
 from hermes.relation_extractor import OpenAIRelationExtractor
 
@@ -179,7 +180,8 @@ class OpenAICombinedExtractor:
                 max_tokens=4096,
                 metadata={"scenario": "combined_ner_re"},
             )
-        except Exception:
+        except Exception as exc:
+            record_extraction_failure("combined", type(exc).__name__)
             logger.warning("Combined NER+RE extraction failed, falling back to empty")
             return [], []
 
@@ -251,6 +253,7 @@ def _extract_json(content: str) -> dict[str, Any] | None:
             pass
 
     logger.warning("Failed to parse combined NER+RE response")
+    record_extraction_failure("combined", "JSONDecodeError")
     return None
 
 

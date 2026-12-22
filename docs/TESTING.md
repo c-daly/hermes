@@ -173,7 +173,7 @@ from pymilvus import connections, Collection
 import time
 
 # Connect to Milvus
-connections.connect(alias="default", host="localhost", port="19530")
+connections.connect(alias="default", host="localhost", port="17530")
 
 # Get the collection (assumes test created it)
 collection = Collection("hermes_embeddings")
@@ -198,7 +198,7 @@ for result in results:
 ```python
 from neo4j import GraphDatabase
 
-driver = GraphDatabase.driver("bolt://localhost:7687", auth=("neo4j", "password"))
+driver = GraphDatabase.driver("bolt://localhost:17687", auth=("neo4j", "logosdev"))
 
 with driver.session() as session:
     # Query for test nodes
@@ -227,7 +227,7 @@ poetry run pip install sentence-transformers
 **Check if Milvus is running:**
 ```bash
 docker ps | grep milvus
-curl http://localhost:19530/healthz
+curl http://localhost:17091/healthz
 ```
 
 **View Milvus logs:**
@@ -253,8 +253,8 @@ If you get "port already in use" errors:
 
 ```bash
 # Check what's using the port
-lsof -i :19530  # Milvus
-lsof -i :7687   # Neo4j
+lsof -i :17530  # Milvus
+lsof -i :17687  # Neo4j
 lsof -i :8080   # Hermes
 
 # Stop existing services

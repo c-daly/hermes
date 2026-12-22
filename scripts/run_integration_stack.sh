@@ -15,15 +15,15 @@ COMPOSE_FILE="${STACK_DIR}/docker-compose.test.yml"
 # environment separate; Compose reads the file directly.
 
 COMPOSE=${COMPOSE_CMD:-"docker compose"}
-# Match the canonical CI infrastructure.
-SERVICES=("neo4j" "milvus-minio" "milvus" "redis")
+# The local Milvus integration tests only require the vector stack.
+# Milvus starts its etcd dependency automatically; etcd has no Docker healthcheck.
+SERVICES=("milvus-minio" "milvus")
 HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-180}
 
 # Published test ports
 PORTS_TO_CHECK=(
   "${HERMES_TEST_MILVUS_PORT:-17530}:Milvus gRPC"
   "${HERMES_TEST_MILVUS_METRICS_PORT:-17091}:Milvus health"
-  "${HERMES_TEST_REDIS_PORT:-6379}:Redis"
 )
 
 info() {
@@ -155,7 +155,6 @@ export MILVUS_PORT=${MILVUS_PORT:-"${HERMES_TEST_MILVUS_PORT:-17530}"}
 export NEO4J_URI=${NEO4J_URI:-"bolt://localhost:${HERMES_TEST_NEO4J_BOLT_PORT:-17687}"}
 export NEO4J_USER=${NEO4J_USER:-"neo4j"}
 export NEO4J_PASSWORD=${NEO4J_PASSWORD:-"logosdev"}
-export REDIS_URL=${REDIS_URL:-"redis://localhost:${HERMES_TEST_REDIS_PORT:-6379}/0"}
 export RUN_HERMES_INTEGRATION=1
 
 default_pytest_args=("tests/integration/" "-v")

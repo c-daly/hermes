@@ -23,6 +23,12 @@ python infra/scripts/copy_test_stacks.py --repo hermes
 
 **Do not hand-edit these files.** Make changes in the LOGOS template and regenerate instead.
 
+The legacy `tests/e2e/stack/hermes/` path links to `containers/` for existing
+commands. The default Compose project is now `hermes-test`; if an older
+`hermes` project is running, inspect and stop that project explicitly using
+`docker compose -p hermes -f containers/docker-compose.test.yml ps -a` and then
+the same command with `down`.
+
 ## Running Integration Tests
 
 Use the helper script from the repo root:
@@ -32,7 +38,7 @@ Use the helper script from the repo root:
 ```
 
 This will:
-1. Start the test infrastructure, including Milvus on host ports 17530 and 17091
+1. Start the Milvus stack (etcd, MinIO and Milvus) on host ports 17530 and 17091
 2. Wait for services to become healthy
 3. Run the integration tests
 4. Clean up containers on exit
@@ -78,5 +84,6 @@ The `.env.test` file exports these variables:
 - `NEO4J_USER=neo4j`
 - `NEO4J_PASSWORD=logosdev`
 
-The integration launcher exports the published host ports for pytest. To run
+The integration launcher exports the published host ports for pytest. The full
+Compose stack also contains Neo4j and Redis for CI. When starting the full stack
 alongside another Redis instance, set `HERMES_TEST_REDIS_PORT` to a free host port.

@@ -8,9 +8,11 @@ import json
 import logging
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Awaitable, Callable, Literal
+
+from logos_config import get_env_value
 
 from hermes.context_cache import ContextCache
 from hermes.proposal_builder import ProposalBuilder
@@ -20,6 +22,16 @@ logger = logging.getLogger(__name__)
 ExperienceKind = Literal[
     "observation", "context", "output", "proposal", "processing_result"
 ]
+DEFAULT_PENDING_BYTES = 64 * 1024 * 1024
+DEFAULT_MAX_EXTRACTIONS = 32
+
+
+class ExperienceDeliveryRejected(Exception):
+    """A raw experience could not be accepted into the local delivery queue."""
+
+    def __init__(self, event_id: str) -> None:
+        self.event_id = event_id
+        super().__init__(f"Experience delivery unavailable (event_id={event_id})")
 
 
 def normalize_conversation_id(metadata: dict[str, Any], request_id: str) -> str:
@@ -126,6 +138,7 @@ class PendingDelivery:
     event_id: str
     transport_id: str
     serialized: str
+    size_bytes: int
 
 
 class DeliveryQueue:
@@ -138,19 +151,29 @@ class DeliveryQueue:
         retry_delay: float = 0.1,
         max_retry_delay: float = 2.0,
         send_timeout: float = 1.0,
+        max_pending_bytes: int = DEFAULT_PENDING_BYTES,
     ) -> None:
+        if max_pending_bytes <= 0:
+            raise ValueError("max_pending_bytes must be positive")
         self._send = send
         self._retry_delay = retry_delay
         self._max_retry_delay = max_retry_delay
         self._send_timeout = send_timeout
         self._queue: asyncio.Queue[PendingDelivery] = asyncio.Queue()
         self._pending: dict[str, str] = {}
+        self._pending_bytes = 0
+        self._max_pending_bytes = max_pending_bytes
         self._task: asyncio.Task[None] | None = None
         self._accepting = True
 
     def start(self) -> None:
         if self._task is None:
             self._task = asyncio.create_task(self._run(), name="experience-delivery")
+
+    @property
+    def pending_bytes(self) -> int:
+        """Serialized bytes retained until Redis acknowledges each envelope."""
+        return self._pending_bytes
 
     def submit(self, envelope: DeliveryEnvelope) -> bool:
         """Accept a serialized event locally without waiting on Redis."""
@@ -168,9 +191,22 @@ class DeliveryQueue:
                 "Experience serialization failed: event_id=%s", envelope.event_id
             )
             return False
+        size_bytes = len(
+            serialized
+        )  # serialize() emits ASCII JSON, one byte per character.
+        if size_bytes > self._max_pending_bytes - self._pending_bytes:
+            logger.error(
+                "Experience delivery capacity exhausted: event_id=%s event_bytes=%d pending_bytes=%d limit_bytes=%d",
+                envelope.event_id,
+                size_bytes,
+                self._pending_bytes,
+                self._max_pending_bytes,
+            )
+            return False
         self._pending[envelope.id] = envelope.event_id
+        self._pending_bytes += size_bytes
         self._queue.put_nowait(
-            PendingDelivery(envelope.event_id, envelope.id, serialized)
+            PendingDelivery(envelope.event_id, envelope.id, serialized, size_bytes)
         )
         return True
 
@@ -195,8 +231,11 @@ class DeliveryQueue:
                     delay = min(delay * 2, self._max_retry_delay)
                 else:
                     self._pending.pop(delivery.transport_id)
+                    self._pending_bytes -= delivery.size_bytes
                     self._queue.task_done()
                     break
+            # Do not retain the last acknowledged payload while waiting for new work.
+            del delivery
 
     async def join(self) -> None:
         """Wait for all currently accepted deliveries to be acknowledged."""
@@ -224,17 +263,77 @@ class DeliveryQueue:
 class ExperienceProducer:
     """Own delivery and independent graph extraction tasks for one lifespan."""
 
-    def __init__(self, cache: ContextCache, builder: ProposalBuilder) -> None:
+    def __init__(
+        self,
+        cache: ContextCache,
+        builder: ProposalBuilder,
+        *,
+        max_pending_bytes: int | None = None,
+        max_extractions: int | None = None,
+    ) -> None:
+        if max_pending_bytes is None:
+            max_pending_bytes = int(
+                get_env_value(
+                    "HERMES_EXPERIENCE_MAX_PENDING_BYTES",
+                    default=str(DEFAULT_PENDING_BYTES),
+                )
+                or ""
+            )
+        if max_extractions is None:
+            max_extractions = int(
+                get_env_value(
+                    "HERMES_EXPERIENCE_MAX_EXTRACTIONS",
+                    default=str(DEFAULT_MAX_EXTRACTIONS),
+                )
+                or ""
+            )
+        if max_extractions <= 0:
+            raise ValueError("max_extractions must be positive")
         self.cache = cache
         self._builder = builder
-        self.delivery = DeliveryQueue(cache.send)
+        self.delivery = DeliveryQueue(cache.send, max_pending_bytes=max_pending_bytes)
         self._extractions: dict[asyncio.Task[None], str] = {}
+        self._max_extractions = max_extractions
 
     def start(self) -> None:
         self.delivery.start()
 
     def emit(self, envelope: DeliveryEnvelope) -> bool:
         return self.delivery.submit(envelope)
+
+    def require(self, envelope: DeliveryEnvelope) -> None:
+        """Reject the calling turn when a required raw occurrence cannot be admitted."""
+        if not self.emit(envelope):
+            # An oversized occurrence may leave room for a small record of its
+            # delivery gap. This record follows the same capacity limit.
+            now = datetime.now(UTC).isoformat()
+            self.emit(
+                replace(
+                    envelope,
+                    id=str(uuid.uuid4()),
+                    event_id=str(
+                        uuid.uuid5(
+                            uuid.NAMESPACE_URL,
+                            f"hermes:delivery-rejected:{envelope.event_id}",
+                        )
+                    ),
+                    kind="experience",
+                    experience_kind="processing_result",
+                    occurred_at=now,
+                    produced_at=now,
+                    created_at=now,
+                    related_event_ids=[*envelope.related_event_ids, envelope.event_id],
+                    payload={
+                        "status": "failed",
+                        "stage": "delivery",
+                        "error_type": "DeliveryRejected",
+                        "rejected_event_id": envelope.event_id,
+                        "rejected_experience_kind": envelope.experience_kind,
+                    },
+                    generation=None,
+                )
+            )
+            raise ExperienceDeliveryRejected(envelope.event_id)
 
     def extract(
         self,
@@ -247,6 +346,11 @@ class ExperienceProducer:
         provider: str = "unknown",
         model: str = "unknown",
     ) -> None:
+        if len(self._extractions) >= self._max_extractions:
+            self._extraction_failure(
+                turn, role, text, [source_event_id], "failed", "ExtractionCapacity"
+            )
+            return
         task = asyncio.create_task(
             self._extract(turn, role, text, metadata, source_event_id, provider, model),
             name=f"proposal-{role}",

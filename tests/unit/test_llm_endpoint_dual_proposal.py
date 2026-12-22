@@ -10,9 +10,9 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 
-from hermes import main
+from hermes import llm, main, services
 from hermes.context_cache import ContextSnapshot
-from hermes.experience_delivery import ExperienceProducer
+from hermes.experience_delivery import ExperienceProducer, TurnIdentity
 from hermes.llm import LLMProviderError
 from hermes.ner_provider import SpacyNERProvider
 
@@ -49,6 +49,23 @@ def proposal_for(text, metadata, **kwargs):
     }
 
 
+def with_prepared_echo(generate):
+    async def invoke(**kwargs):
+        callback = kwargs.pop("on_prepared", None)
+        if callback is not None:
+            callback(
+                "echo",
+                {
+                    "model": kwargs.get("model") or "test-model",
+                    "messages": kwargs["messages"],
+                    "metadata": kwargs.get("metadata") or {},
+                },
+            )
+        return await generate(**kwargs)
+
+    return invoke
+
+
 @pytest.fixture
 async def producer_fixture(monkeypatch):
     wire = []
@@ -79,7 +96,7 @@ async def producer_fixture(monkeypatch):
     producer.start()
     monkeypatch.setattr(main.app.state, "experience_producer", producer, raising=False)
     generate = AsyncMock(return_value=provider_response())
-    monkeypatch.setattr(main, "generate_llm_response", generate)
+    monkeypatch.setattr(main, "generate_llm_response", with_prepared_echo(generate))
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=main.app), base_url="http://test"
     ) as client:
@@ -150,6 +167,12 @@ async def test_turn_preserves_distinct_material_and_proposal_correlations(
     assert generate.await_args.kwargs["provider"] == "echo"
     assert generate.await_args.kwargs["temperature"] == 0.3
     assert generate.await_args.kwargs["max_tokens"] == 64
+    assert context["payload"]["provider_request_prepared"] is True
+    assert context["payload"]["model"] == "test-model"
+    assert "temperature" not in context["payload"]
+    assert "max_tokens" not in context["payload"]
+    assert context["payload"]["requested_settings"]["temperature"] == 0.3
+    assert context["payload"]["requested_settings"]["max_tokens"] == 64
     assert context["payload"]["messages"][-2] == context["payload"]["context_message"]
     assert "confidence=0.5" in context["payload"]["messages"][-2]["content"]
     assert context["related_event_ids"] == [obs["event_id"]]
@@ -343,7 +366,9 @@ async def test_lifespan_starts_producer_and_drains_real_handler(monkeypatch):
         "redis.from_url", Mock(side_effect=ConnectionError("test registry unavailable"))
     )
     monkeypatch.setattr(
-        main, "generate_llm_response", AsyncMock(return_value=provider_response())
+        main,
+        "generate_llm_response",
+        with_prepared_echo(AsyncMock(return_value=provider_response())),
     )
     async with main.lifespan(main.app):
         async with httpx.AsyncClient(
@@ -400,3 +425,240 @@ async def test_slow_local_ner_does_not_block_provider_completion(producer_fixtur
         release.set()
     await drain(producer)
     assert finished_local_inference.is_set()
+
+
+@pytest.mark.asyncio
+async def test_raw_observation_rejection_skips_provider_and_extraction(
+    producer_fixture,
+):
+    client, producer, cache, builder, generate, events = producer_fixture
+    producer.delivery._max_pending_bytes = 1
+    response = await client.post(
+        "/llm",
+        json={"prompt": "question"},
+        headers={"X-Request-ID": "overload-observation"},
+    )
+    turn = TurnIdentity.create("overload-observation", {})
+    assert response.status_code == 503
+    assert turn.event_id("user-observation") in response.json()["detail"]
+    generate.assert_not_awaited()
+    builder.build.assert_not_awaited()
+    cache.read_context.assert_not_awaited()
+    assert not events
+
+
+@pytest.mark.asyncio
+async def test_context_rejection_skips_provider_call(producer_fixture):
+    client, producer, cache, _, generate, events = producer_fixture
+    producer.delivery._max_pending_bytes = 4000
+    cache.read_context.return_value = ContextSnapshot(
+        [{"name": "x" * 5000}], "generation", "hit"
+    )
+    response = await client.post(
+        "/llm",
+        json={"prompt": "question"},
+        headers={"X-Request-ID": "overload-context"},
+    )
+    turn = TurnIdentity.create("overload-context", {})
+    assert response.status_code == 503
+    assert turn.event_id("provider-context") in response.json()["detail"]
+    generate.assert_not_awaited()
+    await drain(producer)
+    assert any(event["experience_kind"] == "observation" for event in events)
+    assert not any(event["experience_kind"] == "output" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_output_rejection_reports_actual_undelivered_occurrence(producer_fixture):
+    client, producer, _, builder, generate, events = producer_fixture
+    producer.delivery._max_pending_bytes = 6000
+    generate.return_value = provider_response("x" * 10000)
+    response = await client.post(
+        "/llm", json={"prompt": "question"}, headers={"X-Request-ID": "overload-output"}
+    )
+    turn = TurnIdentity.create("overload-output", {})
+    assert response.status_code == 503
+    assert turn.event_id("assistant-output") in response.json()["detail"]
+    generate.assert_awaited_once()
+    await drain(producer)
+    assert {event["experience_kind"] for event in events}.issuperset(
+        {"observation", "context"}
+    )
+    assert not any(event["experience_kind"] == "output" for event in events)
+    assert all(
+        call.kwargs["text"] == "question" for call in builder.build.await_args_list
+    )
+    gap = next(event for event in events if event["payload"].get("stage") == "delivery")
+    assert gap["payload"]["rejected_event_id"] == turn.event_id("assistant-output")
+    assert gap["generation"] is None
+
+
+@pytest.mark.asyncio
+async def test_extraction_saturation_preserves_raw_reply_and_failed_outcome(
+    producer_fixture,
+):
+    client, producer, _, builder, _, events = producer_fixture
+    producer._max_extractions = 1
+    release = asyncio.Event()
+
+    async def blocked(**kwargs):
+        await release.wait()
+        return proposal_for(**kwargs)
+
+    builder.build.side_effect = blocked
+    try:
+        response = await client.post("/llm", json={"prompt": "question"})
+        assert response.status_code == 200
+        await asyncio.wait_for(producer.delivery.join(), timeout=1)
+        output = next(event for event in events if event["experience_kind"] == "output")
+        failure = next(
+            event for event in events if event["experience_kind"] == "processing_result"
+        )
+        assert failure["payload"]["status"] == "failed"
+        assert failure["payload"]["error_type"] == "ExtractionCapacity"
+        assert failure["related_event_ids"] == [output["event_id"]]
+        assert failure["generation"].endswith(":01")
+        builder.build.assert_awaited_once()
+    finally:
+        release.set()
+    await drain(producer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model,effort,expected",
+    [
+        (
+            "gpt-5-mini",
+            "medium",
+            {"max_completion_tokens": 64, "reasoning_effort": "medium"},
+        ),
+        ("o3", "none", {"max_completion_tokens": 64}),
+        ("gpt-4o-mini", "medium", {"max_tokens": 64, "temperature": 0.3}),
+    ],
+)
+async def test_openai_records_actual_http_payload_without_credentials(
+    producer_fixture,
+    monkeypatch,
+    model,
+    effort,
+    expected,
+):
+    client, producer, _, _, _, events = producer_fixture
+    monkeypatch.setattr(main, "generate_llm_response", services.generate_llm_response)
+    monkeypatch.setenv("HERMES_LLM_REASONING_EFFORT", effort)
+    provider = llm.OpenAIProvider("test-only-key", "https://provider.invalid/v1", model)
+    monkeypatch.setattr(llm, "_get_provider", lambda _: provider)
+    actual = []
+
+    def remote(request):
+        assert request.headers["Authorization"] == "Bearer test-only-key"
+        actual.append(json.loads(request.content))
+        body = provider_response()
+        body["model"] = model
+        return httpx.Response(200, json=body)
+
+    http_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        llm.httpx,
+        "AsyncClient",
+        lambda **kwargs: http_client(transport=httpx.MockTransport(remote), **kwargs),
+    )
+    response = await client.post(
+        "/llm",
+        json={
+            "prompt": "question",
+            "provider": "openai",
+            "temperature": 0.3,
+            "max_tokens": 64,
+        },
+    )
+    assert response.status_code == 200
+    await drain(producer)
+    context = next(
+        event["payload"] for event in events if event["experience_kind"] == "context"
+    )
+    assert context["provider"] == "openai"
+    assert context["provider_request_prepared"] is True
+    assert actual == [{"model": model, "messages": context["messages"], **expected}]
+    assert all(context[field] == value for field, value in actual[0].items())
+    for field in (
+        "temperature",
+        "max_tokens",
+        "max_completion_tokens",
+        "reasoning_effort",
+    ):
+        assert (field in context) == (field in expected)
+    assert context["requested_settings"]["model"] is None
+    assert context["requested_settings"]["temperature"] == 0.3
+    assert context["requested_settings"]["max_tokens"] == 64
+    assert "test-only-key" not in json.dumps(events)
+
+
+@pytest.mark.asyncio
+async def test_real_echo_records_resolved_model_and_omits_unused_sampling_settings(
+    producer_fixture, monkeypatch
+):
+    client, producer, _, _, _, events = producer_fixture
+    monkeypatch.setattr(main, "generate_llm_response", services.generate_llm_response)
+    monkeypatch.setattr(llm, "_get_provider", lambda _: llm.EchoProvider("echo-model"))
+    response = await client.post(
+        "/llm",
+        json={
+            "prompt": "question",
+            "provider": "echo",
+            "temperature": 0.3,
+            "max_tokens": 64,
+            "metadata": {"scenario": "recognition"},
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["model"] == "echo-model"
+    await drain(producer)
+    context = next(
+        event["payload"] for event in events if event["experience_kind"] == "context"
+    )
+    assert context["provider"] == "echo"
+    assert context["model"] == "echo-model"
+    assert context["metadata"] == {"scenario": "recognition"}
+    assert "temperature" not in context and "max_tokens" not in context
+    assert context["requested_settings"]["temperature"] == 0.3
+    assert context["requested_settings"]["max_tokens"] == 64
+
+
+@pytest.mark.asyncio
+async def test_openai_rejection_stops_before_http_request(
+    producer_fixture, monkeypatch
+):
+    client, producer, cache, _, _, _ = producer_fixture
+    producer.delivery._max_pending_bytes = 4000
+    cache.read_context.return_value = ContextSnapshot(
+        [{"name": "x" * 5000}], "generation", "hit"
+    )
+    monkeypatch.setattr(main, "generate_llm_response", services.generate_llm_response)
+    monkeypatch.setattr(
+        llm,
+        "_get_provider",
+        lambda _: llm.OpenAIProvider(
+            "test-only-key", "https://provider.invalid/v1", "gpt-5-mini"
+        ),
+    )
+    remote = Mock(side_effect=AssertionError("provider must not be called"))
+    http_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        llm.httpx,
+        "AsyncClient",
+        lambda **kwargs: http_client(transport=httpx.MockTransport(remote), **kwargs),
+    )
+    response = await client.post(
+        "/llm",
+        json={"prompt": "question", "provider": "openai"},
+        headers={"X-Request-ID": "rejected-http"},
+    )
+    assert response.status_code == 503
+    assert (
+        TurnIdentity.create("rejected-http", {}).event_id("provider-context")
+        in response.json()["detail"]
+    )
+    remote.assert_not_called()
+    await drain(producer)

@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -11,6 +12,7 @@ from redis.exceptions import ConnectionError
 
 from hermes.experience_delivery import (
     DeliveryQueue,
+    ExperienceProducer,
     TurnIdentity,
     normalize_conversation_id,
 )
@@ -130,3 +132,52 @@ async def test_parallel_extraction_outcomes_are_request_local():
     failed, clean = await asyncio.gather(build(True), build(False))
     assert failed == [{"stage": "ner", "error_type": "RuntimeError"}]
     assert clean == []
+
+
+@pytest.mark.asyncio
+async def test_pending_byte_budget_includes_inflight_until_acknowledged(monkeypatch):
+    errors = Mock()
+    monkeypatch.setattr("hermes.experience_delivery.logger.error", errors)
+    turn = TurnIdentity.create("req", {})
+    first = event(turn, "first 🐦")
+    second = event(turn, "later")
+    first_size = len(first.serialize().encode("utf-8"))
+    release = asyncio.Event()
+    started = asyncio.Event()
+    sent = []
+
+    async def send(serialized):
+        sent.append(serialized)
+        started.set()
+        await release.wait()
+        return 1
+
+    queue = DeliveryQueue(send, max_pending_bytes=first_size)
+    queue.start()
+    try:
+        assert queue.submit(first)
+        await started.wait()
+        assert queue.pending_bytes == first_size
+        assert queue.submit(first)  # Already pending; bytes are not counted twice.
+        assert queue.pending_bytes == first_size
+        assert not queue.submit(second)
+        assert errors.call_args.args[1] == second.event_id
+        assert queue.pending_bytes == first_size
+        release.set()
+        await asyncio.wait_for(queue.join(), timeout=1)
+        assert queue.pending_bytes == 0
+        assert queue.submit(second)
+        await asyncio.wait_for(queue.join(), timeout=1)
+        assert queue.pending_bytes == 0
+        assert sent == [first.serialize(), second.serialize()]
+    finally:
+        release.set()
+        assert not await queue.close(timeout=1)
+
+
+def test_producer_capacity_limits_can_be_configured(monkeypatch):
+    monkeypatch.setenv("HERMES_EXPERIENCE_MAX_PENDING_BYTES", "4096")
+    monkeypatch.setenv("HERMES_EXPERIENCE_MAX_EXTRACTIONS", "2")
+    producer = ExperienceProducer(SimpleNamespace(send=Mock()), Mock())
+    assert producer.delivery._max_pending_bytes == 4096
+    assert producer._max_extractions == 2

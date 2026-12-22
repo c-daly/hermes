@@ -13,7 +13,7 @@ from typing import Any, Callable, Dict, List, Optional, TypeVar
 
 from hermes import milvus_client
 from hermes.embedding_provider import get_embedding_provider
-from hermes.llm import generate_completion, llm_service_health
+from hermes.llm import ProviderPrepared, generate_completion, llm_service_health
 
 logger = logging.getLogger(__name__)
 
@@ -369,6 +369,7 @@ async def generate_llm_response(
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
     metadata: Optional[Dict[str, Any]] = None,
+    on_prepared: Optional[ProviderPrepared] = None,
 ) -> Dict[str, Any]:
     """Proxy LLM requests to the configured provider."""
     return await generate_completion(
@@ -378,6 +379,7 @@ async def generate_llm_response(
         temperature=temperature,
         max_tokens=max_tokens,
         metadata=metadata,
+        on_prepared=on_prepared,
     )
 
 

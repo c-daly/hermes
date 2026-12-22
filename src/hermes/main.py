@@ -127,7 +127,11 @@ from starlette.responses import Response as StarletteResponse
 from hermes import __version__, milvus_client
 from hermes.canonical import canonicalize
 from hermes.context_cache import ContextCache, ContextSnapshot
-from hermes.experience_delivery import ExperienceProducer, TurnIdentity
+from hermes.experience_delivery import (
+    ExperienceDeliveryRejected,
+    ExperienceProducer,
+    TurnIdentity,
+)
 from hermes.llm import (
     LLMProviderError,
     LLMProviderNotConfiguredError,
@@ -936,7 +940,7 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                         {"text": user_text, "request": request.model_dump(mode="json")},
                         occurred_at=turn.received_at,
                     )
-                    producer.emit(observation)
+                    producer.require(observation)
                     source_ids.append(observation.event_id)
                     if user_text:
                         snapshot = await producer.cache.read_context(
@@ -953,22 +957,32 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
             provider_messages = [
                 msg.model_dump(exclude_none=True) for msg in normalized_messages
             ]
-            provider_input = {
-                "messages": provider_messages,
+            requested_settings = {
                 "provider": request.provider,
                 "model": request.model,
                 "temperature": request.temperature,
                 "max_tokens": request.max_tokens,
                 "metadata": request.metadata,
             }
-            if producer is not None:
+            context_recorded = False
+
+            def record_provider_context(
+                provider_name: str | None, applied: dict[str, Any] | None
+            ) -> None:
+                nonlocal context_recorded
+                if producer is None:
+                    return
                 now = datetime.now(timezone.utc)
                 context_event = turn.envelope(
                     "provider-context",
                     "context",
                     "system",
                     {
-                        **provider_input,
+                        "messages": provider_messages,
+                        **(applied or {}),
+                        "provider": provider_name,
+                        "provider_request_prepared": applied is not None,
+                        "requested_settings": requested_settings,
                         "context": snapshot.items,
                         "context_generation": snapshot.generation,
                         "context_status": snapshot.status,
@@ -978,18 +992,20 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                     produced_at=now,
                     related_event_ids=source_ids,
                 )
-                producer.emit(context_event)
-                if user_text is not None:
-                    producer.extract(
-                        turn,
-                        "user",
-                        user_text,
-                        ctx_metadata,
-                        source_ids[0],
-                        provider=request.provider or "unknown",
-                        model=request.model or "unknown",
-                    )
+                producer.require(context_event)
+                context_recorded = True
                 source_ids.append(context_event.event_id)
+
+            if producer is not None and user_text is not None:
+                producer.extract(
+                    turn,
+                    "user",
+                    user_text,
+                    ctx_metadata,
+                    source_ids[0],
+                    provider=request.provider or "unknown",
+                    model=request.model or "unknown",
+                )
 
             try:
                 result = await generate_llm_response(
@@ -999,10 +1015,27 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                     temperature=request.temperature,
                     max_tokens=request.max_tokens,
                     metadata=request.metadata,
+                    on_prepared=(
+                        record_provider_context if producer is not None else None
+                    ),
                 )
+                if producer is not None and not context_recorded:
+                    logger.error(
+                        "Provider did not report preparation: event_id=%s",
+                        turn.event_id("provider-context"),
+                    )
+                    raise ExperienceDeliveryRejected(turn.event_id("provider-context"))
                 response = LLMResponse(**result)
+            except ExperienceDeliveryRejected:
+                raise
             except (Exception, asyncio.CancelledError) as exc:
                 if producer is not None:
+                    if not context_recorded:
+                        try:
+                            record_provider_context(None, None)
+                        except ExperienceDeliveryRejected:
+                            if not isinstance(exc, asyncio.CancelledError):
+                                raise
                     now = datetime.now(timezone.utc)
                     producer.emit(
                         turn.envelope(
@@ -1053,7 +1086,7 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                     produced_at=produced_at,
                     related_event_ids=source_ids,
                 )
-                producer.emit(output)
+                producer.require(output)
                 producer.extract(
                     turn,
                     "assistant",
@@ -1065,6 +1098,9 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                 )
 
             return response
+        except ExperienceDeliveryRejected as exc:
+            span.set_status(StatusCode.ERROR, str(exc))
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except HTTPException:
             raise
         except LLMProviderNotConfiguredError as exc:

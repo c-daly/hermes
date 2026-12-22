@@ -15,9 +15,9 @@ Hermes now automatically persists text embeddings to Milvus when the `/embed_tex
 Configure Milvus connection via environment variables:
 
 ```bash
-# .env file or tests/e2e/stack/hermes/.env.test
+# Host-side test connection (the generated containers/.env.test uses internal ports)
 MILVUS_HOST=localhost
-MILVUS_PORT=19530
+MILVUS_PORT=17530
 MILVUS_COLLECTION_NAME=hermes_embeddings
 ```
 
@@ -41,13 +41,13 @@ For testing and development, use Docker Compose:
 
 ```bash
 # Start Milvus and dependencies
-docker compose -f tests/e2e/stack/hermes/docker-compose.test.yml up -d
+docker compose -f containers/docker-compose.test.yml up -d
 
 # Check status
 docker ps --filter "name=hermes-test-milvus"
 
 # Stop services
-docker compose -f tests/e2e/stack/hermes/docker-compose.test.yml down -v
+docker compose -f containers/docker-compose.test.yml down -v
 ```
 
 ### API Usage
@@ -80,7 +80,7 @@ You can query the persisted embeddings using the pymilvus client:
 from pymilvus import connections, Collection
 
 # Connect to Milvus
-connections.connect(host="localhost", port="19530")
+connections.connect(host="localhost", port="17530")
 
 # Get collection
 collection = Collection("hermes_embeddings")
@@ -119,10 +119,10 @@ docker run -d \
 
 ### Docker Compose
 
-The `tests/e2e/stack/hermes/docker-compose.test.yml` includes a complete Milvus stack:
+The `containers/docker-compose.test.yml` includes a complete Milvus stack:
 
 ```bash
-docker compose -f tests/e2e/stack/hermes/docker-compose.test.yml up -d
+docker compose -f containers/docker-compose.test.yml up -d
 ```
 
 ### Kubernetes
@@ -153,13 +153,13 @@ Integration tests require a running Milvus instance and ML dependencies:
 
 ```bash
 # Start Milvus
-docker compose -f tests/e2e/stack/hermes/docker-compose.test.yml up -d
+docker compose -f containers/docker-compose.test.yml up -d
 
 # Install ML dependencies
 pip install sentence-transformers
 
 # Run integration tests
-pytest tests/test_milvus_integration.py -v
+MILVUS_PORT=17530 pytest tests/integration/ -v
 ```
 
 ## Graceful Degradation
@@ -195,7 +195,7 @@ The health endpoint returns Milvus connectivity status:
   "milvus": {
     "connected": true,
     "host": "localhost",
-    "port": "19530",
+    "port": "17530",
     "collection": "hermes_embeddings"
   },
   "queue": {
@@ -210,7 +210,7 @@ Logs will also show initialization status:
 
 ```
 INFO:hermes.milvus_client:Initializing Milvus integration...
-INFO:hermes.milvus_client:Connected to Milvus at localhost:19530
+INFO:hermes.milvus_client:Connected to Milvus at localhost:17530
 INFO:hermes.milvus_client:Milvus integration initialized successfully
 ```
 
@@ -221,7 +221,7 @@ INFO:hermes.milvus_client:Milvus integration initialized successfully
 If Hermes can't connect to Milvus:
 
 1. Check Milvus is running: `docker ps --filter "name=milvus"`
-2. Check network connectivity: `curl http://localhost:9091/healthz`
+2. Check network connectivity: `curl http://localhost:17091/healthz`
 3. Verify environment variables: `echo $MILVUS_HOST`
 4. Check logs: `docker logs hermes-test-milvus`
 
@@ -229,7 +229,7 @@ If Hermes can't connect to Milvus:
 
 If the collection can't be created:
 
-1. Check Milvus health: `curl http://localhost:9091/healthz`
+1. Check Milvus health: `curl http://localhost:17091/healthz`
 2. Verify collection doesn't exist with wrong schema
 3. Drop and recreate: Use `utility.drop_collection()` then restart Hermes
 

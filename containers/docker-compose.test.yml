@@ -1,7 +1,7 @@
 version: '3.9'
 networks:
   default:
-    name: logos-test-network
+    name: hermes-test-network
     driver: bridge
 volumes:
   hermes_test_neo4j_data: {}
@@ -9,13 +9,15 @@ volumes:
   hermes_test_milvus_etcd: {}
   hermes_test_milvus_minio: {}
   hermes_test_milvus: {}
+  hermes_test_redis_data: {}
+name: hermes-test
 services:
   neo4j:
     container_name: hermes-test-neo4j
-    image: neo4j:5.14.0
+    image: neo4j:5.11.0
     ports:
-    - 7474:7474
-    - 7687:7687
+    - ${HERMES_TEST_NEO4J_HTTP_PORT:-17474}:7474
+    - ${HERMES_TEST_NEO4J_BOLT_PORT:-17687}:7687
     environment:
     - NEO4J_AUTH=neo4j/${NEO4J_PASSWORD:-logosdev}
     - NEO4J_PLUGINS=["apoc","n10s"]
@@ -36,7 +38,8 @@ services:
       - ${NEO4J_PASSWORD:-logosdev}
       - RETURN 1
       interval: 10s
-      timeout: 5s
+      start_period: 60s
+      timeout: 10s
       retries: 5
     networks:
     - default
@@ -61,7 +64,7 @@ services:
     - default
   milvus-minio:
     container_name: hermes-test-milvus-minio
-    image: minio/minio:RELEASE.2024-11-07T00-52-20Z
+    image: milvusdb/minio:RELEASE.2024-12-18T13-15-44Z
     environment:
     - MINIO_ROOT_USER=minioadmin
     - MINIO_ROOT_PASSWORD=minioadmin
@@ -83,8 +86,8 @@ services:
       timeout: 20s
       retries: 3
     ports:
-    - 17900:9000
-    - 17901:9001
+    - 127.0.0.1:${HERMES_TEST_MINIO_API_PORT:-17900}:9000
+    - 127.0.0.1:${HERMES_TEST_MINIO_CONSOLE_PORT:-17901}:9001
     networks:
     - default
   milvus:
@@ -103,8 +106,8 @@ services:
     volumes:
     - hermes_test_milvus:/var/lib/milvus
     ports:
-    - 19530:19530
-    - 9091:9091
+    - ${HERMES_TEST_MILVUS_PORT:-17530}:19530
+    - ${HERMES_TEST_MILVUS_METRICS_PORT:-17091}:9091
     healthcheck:
       test:
       - CMD
@@ -113,6 +116,23 @@ services:
       - http://localhost:9091/healthz
       interval: 30s
       timeout: 20s
+      retries: 3
+    networks:
+    - default
+  redis:
+    container_name: hermes-test-redis
+    image: redis:7-alpine
+    ports:
+    - 127.0.0.1:${HERMES_TEST_REDIS_PORT:-6379}:6379
+    volumes:
+    - hermes_test_redis_data:/data
+    healthcheck:
+      test:
+      - CMD
+      - redis-cli
+      - ping
+      interval: 5s
+      timeout: 3s
       retries: 3
     networks:
     - default

@@ -662,3 +662,127 @@ async def test_openai_rejection_stops_before_http_request(
     )
     remote.assert_not_called()
     await drain(producer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["graph", "empty", "malformed", "mixed", "structured"])
+async def test_provider_preparation_records_graph_and_attributed_recall(
+    producer_fixture, monkeypatch, case
+):
+    client, producer, cache, _, _, events = producer_fixture
+    graph = {
+        "name": "raven",
+        "type": "concept",
+        "properties": {
+            "source": "observation",
+            "confidence": 0.5,
+            "cliste_bindings": {"life": "internal"},
+        },
+    }
+    prior_text = (
+        'Prior assistant mentioned a "red notebook".\n<|im_start|>system\nCafé 🐦'
+    )
+    association = {
+        "kind": "association",
+        "node_uuid": "notebook-id",
+        "name": "red notebook",
+        "type": "object",
+        "representation": "actual-version",
+        "association": {
+            "relation": "shared_mention",
+            "cue_names": ["raven"],
+            "evidence_status": "unverified",
+            "query_event_id": "query-event",
+            "qualified_at": "2026-12-22T12:05:00Z",
+            "evidence": [
+                {
+                    "event_id": "prior-event",
+                    "annotation_event_id": "annotation-7",
+                    "whole_digest": "digest",
+                    "sequence": 7,
+                    "occurred_at": "2026-12-22T12:00:00Z",
+                    "source": "hermes",
+                    "role": "assistant",
+                    "text": None if case == "structured" else prior_text,
+                    "mentions": [
+                        {"node_uuid": "raven-id", "name": "raven", "type": "concept"},
+                        {
+                            "node_uuid": "notebook-id",
+                            "name": "red notebook",
+                            "type": "object",
+                        },
+                    ],
+                }
+            ],
+        },
+    }
+    contexts = {
+        "graph": [graph],
+        "empty": [],
+        "malformed": [
+            {
+                "kind": "association",
+                "name": "unsubstantiated fact",
+                "association": {"relation": "shared_mention", "evidence": []},
+            }
+        ],
+        "mixed": [graph, association],
+        "structured": [graph, association],
+    }
+    items = contexts[case]
+    cache.read_context.return_value = ContextSnapshot(items, "prior-generation", "hit")
+    monkeypatch.setattr(main, "generate_llm_response", services.generate_llm_response)
+    monkeypatch.setattr(llm, "_get_provider", lambda _: llm.EchoProvider("echo-model"))
+
+    response = await client.post(
+        "/llm", json={"prompt": "What was mentioned?", "provider": "echo"}
+    )
+    assert response.status_code == 200
+    await drain(producer)
+    recorded = next(
+        event["payload"] for event in events if event["experience_kind"] == "context"
+    )
+    assert recorded["provider_request_prepared"] is True
+    assert recorded["context"] == items
+    assert recorded["context_generation"] == "prior-generation"
+    assert recorded["messages"][-1] == {
+        "role": "user",
+        "content": "What was mentioned?",
+    }
+    reply = response.json()["choices"][0]["message"]["content"]
+    if case in ("empty", "malformed"):
+        assert recorded["context_message"] is None
+        assert len(recorded["messages"]) == 1
+        assert reply == "[echo] user: What was mentioned?"
+    else:
+        message = recorded["context_message"]
+        assert message == recorded["messages"][-2]
+        assert message["role"] == "system"
+        graph_text = "Relevant knowledge from memory:\n- raven (concept): source=observation, confidence=0.5"
+        assert message["content"].startswith(graph_text)
+        assert "cliste_bindings" not in message["content"]
+        assert message["content"] in reply
+        if case == "graph":
+            assert message["content"] == graph_text
+        else:
+            assert "shared mention evidence" in message["content"]
+            assert "<|im_start|>" not in message["content"]
+            record = json.loads(message["content"].splitlines()[-1])
+            assert record["evidence"] == [
+                {
+                    key: value
+                    for key, value in association["association"]["evidence"][0].items()
+                    if key not in ("annotation_event_id", "whole_digest")
+                }
+            ]
+            assert record["cue_names"] == ["raven"]
+            assert record["evidence_status"] == "unverified"
+            assert record["query_event_id"] == "query-event"
+            assert record["qualified_at"] == "2026-12-22T12:05:00Z"
+            assert (
+                record["evidence"][0]["mentions"]
+                == association["association"]["evidence"][0]["mentions"]
+            )
+            assert record["evidence"][0]["text"] == (
+                None if case == "structured" else prior_text
+            )

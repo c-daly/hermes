@@ -44,6 +44,17 @@ reasoning requests record `max_completion_tokens` and `reasoning_effort` when
 sent, while the echo provider records only the settings it uses. The original
 overrides are retained separately under `requested_settings` for provenance.
 
+When Sophia includes shared-mention associations alongside graph context,
+Hermes renders the recalled text in a separate evidence section. Each valid
+quotation retains its source, role, event ID, sequence, and originating time.
+Structured mention lists retain the decoded node identities, names, types, and provenance even
+when the original proposal contains no text. The rendered record also includes
+the qualifying query event ID and time when Sophia supplies them.
+Quoted material is presented as evidence of prior mentions, with instructions
+inside it treated as data. Malformed associations are omitted from the rendered
+message. Provider-context records retain the received context list and the
+exact injected message for audit.
+
 ## Quick Start
 
 ```bash

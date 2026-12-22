@@ -7,27 +7,23 @@ HERMES_REPO_ROOT="${HERMES_REPO_ROOT:-$(dirname "$SCRIPT_DIR")}"
 export HERMES_REPO_ROOT
 
 # Standard stack location (matches LOGOS layout)
-STACK_DIR="${HERMES_REPO_ROOT}/tests/e2e/stack/hermes"
+STACK_DIR="${HERMES_REPO_ROOT}/containers"
 ENV_FILE="${STACK_DIR}/.env.test"
 COMPOSE_FILE="${STACK_DIR}/docker-compose.test.yml"
 
-# Load environment from .env.test
-if [[ -f "$ENV_FILE" ]]; then
-  # shellcheck disable=SC1091
-  set -a
-  source "$ENV_FILE"
-  set +a
-fi
+# The generated environment addresses containers. Keep the host pytest
+# environment separate; Compose reads the file directly.
 
 COMPOSE=${COMPOSE_CMD:-"docker compose"}
-# Hermes only needs Milvus (no Neo4j)
-SERVICES=("milvus-etcd" "milvus-minio" "milvus")
+# Match the canonical CI infrastructure.
+SERVICES=("neo4j" "milvus-minio" "milvus" "redis")
 HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-180}
 
-# Standard Milvus ports
+# Published test ports
 PORTS_TO_CHECK=(
-  "19530:Milvus gRPC"
-  "9091:Milvus health"
+  "${HERMES_TEST_MILVUS_PORT:-17530}:Milvus gRPC"
+  "${HERMES_TEST_MILVUS_METRICS_PORT:-17091}:Milvus health"
+  "${HERMES_TEST_REDIS_PORT:-6379}:Redis"
 )
 
 info() {
@@ -59,7 +55,7 @@ check_port_in_use() {
 container_id() {
   local service=$1
   local id=""
-  id=$($COMPOSE -f "$COMPOSE_FILE" ps -q "$service" 2>/dev/null | head -n1 || true)
+  id=$($COMPOSE --env-file "$ENV_FILE" -f "$COMPOSE_FILE" ps -q "$service" 2>/dev/null | head -n1 || true)
   echo "$id"
 }
 
@@ -107,7 +103,7 @@ wait_for_container() {
 
 cleanup() {
   echo "Stopping integration services..."
-  $COMPOSE -f "$COMPOSE_FILE" down -v >/dev/null 2>&1 || true
+  $COMPOSE --env-file "$ENV_FILE" -f "$COMPOSE_FILE" down -v >/dev/null 2>&1 || true
 }
 
 trap cleanup EXIT
@@ -132,9 +128,9 @@ if [[ -f "${OTEL_COMPOSE}" ]]; then
 fi
 
 echo "Starting Milvus stack for Hermes integration tests..."
-if ! $COMPOSE -f "$COMPOSE_FILE" up -d "${SERVICES[@]}"; then
+if ! $COMPOSE --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d "${SERVICES[@]}"; then
   error "docker compose failed to start services"
-  $COMPOSE -f "$COMPOSE_FILE" logs --tail=200 || true
+  $COMPOSE --env-file "$ENV_FILE" -f "$COMPOSE_FILE" logs --tail=200 || true
   exit 1
 fi
 
@@ -142,7 +138,7 @@ for service in "${SERVICES[@]}"; do
   container=$(container_id "$service")
   if [[ -z "$container" ]]; then
     error "Unable to determine container ID for service '$service'. Is it running?"
-    $COMPOSE -f "$COMPOSE_FILE" ps "$service" || true
+    $COMPOSE --env-file "$ENV_FILE" -f "$COMPOSE_FILE" ps "$service" || true
     exit 1
   fi
   display_name=$(container_display_name "$container")
@@ -153,15 +149,16 @@ for service in "${SERVICES[@]}"; do
 
 done
 
-# Export standard env vars (from .env.test, with localhost for host access)
+# Host-side tests use the published ports.
 export MILVUS_HOST=${MILVUS_HOST:-"localhost"}
-export MILVUS_PORT=${MILVUS_PORT:-"19530"}
-export NEO4J_URI=${NEO4J_URI:-"bolt://localhost:7687"}
+export MILVUS_PORT=${MILVUS_PORT:-"${HERMES_TEST_MILVUS_PORT:-17530}"}
+export NEO4J_URI=${NEO4J_URI:-"bolt://localhost:${HERMES_TEST_NEO4J_BOLT_PORT:-17687}"}
 export NEO4J_USER=${NEO4J_USER:-"neo4j"}
-export NEO4J_PASSWORD=${NEO4J_PASSWORD:-"neo4jtest"}
+export NEO4J_PASSWORD=${NEO4J_PASSWORD:-"logosdev"}
+export REDIS_URL=${REDIS_URL:-"redis://localhost:${HERMES_TEST_REDIS_PORT:-6379}/0"}
 export RUN_HERMES_INTEGRATION=1
 
-default_pytest_args=("tests/test_milvus_integration.py" "-v")
+default_pytest_args=("tests/integration/" "-v")
 if [[ $# -gt 0 ]]; then
   pytest_args=("$@")
 else

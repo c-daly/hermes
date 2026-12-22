@@ -75,14 +75,16 @@ def load_env_file(env_path: str | Path | None = None) -> dict[str, str]:
     """Load environment variables from a .env file.
 
     Args:
-        env_path: Path to .env file. If None, tries .env.test in repo root.
+        env_path: Path to .env file. If None, uses containers/.env.test.
 
     Returns:
         Dictionary of environment variables
     """
     if env_path is None:
         repo_root = get_repo_root()
-        env_path = repo_root / ".env.test"
+        env_path = repo_root / "containers" / ".env.test"
+        if not env_path.exists():
+            env_path = repo_root / ".env.test"
 
     path = Path(env_path)
     env: dict[str, str] = {}

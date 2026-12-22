@@ -98,30 +98,30 @@ Run the shared test stack helper (recommended):
 
 The script will:
 
-- Warn you about any conflicting ports (19530/9091 for Milvus)
-- Start `milvus-etcd`, `milvus-minio`, and `milvus` via `tests/e2e/stack/hermes/docker-compose.test.yml`
+- Warn you about any conflicting ports (17530/17091 for Milvus)
+- Start `milvus-etcd`, `milvus-minio`, and `milvus` via `containers/docker-compose.test.yml`
 - Wait for each container to report healthy, tailing logs automatically on failure
-- Export the expected `MILVUS_*` variables (port 19530)
-- Run `poetry run pytest tests/test_milvus_integration.py -v` (pass additional pytest args to override)
+- Export the expected `MILVUS_*` variables (port 17530)
+- Run `poetry run pytest tests/integration/ -v` (pass additional pytest args to override)
 
 Environment overrides (`NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`, `MILVUS_HOST`, `MILVUS_PORT`) are honored, making it easy to target an already running shared stack instead of launching new containers.
 
 If you need to keep the stack running for manual testing, stop the script with `CTRL+C` *after* the services report healthy and before pytest launches, or start services manually with:
 
 ```bash
-docker compose -f tests/e2e/stack/hermes/docker-compose.test.yml up -d
+docker compose -f containers/docker-compose.test.yml up -d
 ```
 
 This starts:
-- Milvus (with etcd and MinIO dependencies) on port 19530
+- Milvus (with etcd and MinIO dependencies) on port 17530
 
 ### 2. Wait for Services to be Ready
 
 Skip this step if you used `./scripts/run_integration_stack.sh`; it already polls container health and dumps logs on failure.
 
 ```bash
-# Wait for Milvus (port 9091 for health, 19530 for gRPC)
-timeout 120 bash -c 'until curl -f http://localhost:9091/healthz 2>/dev/null; do echo "Waiting for Milvus..."; sleep 2; done'
+# Wait for Milvus (port 17091 for health, 17530 for gRPC)
+timeout 120 bash -c 'until curl -f http://localhost:17091/healthz 2>/dev/null; do echo "Waiting for Milvus..."; sleep 2; done'
 ```
 
 ### 3. Install ML Dependencies
@@ -135,17 +135,17 @@ poetry run pip install sentence-transformers
 
 ```bash
 # Run all integration tests
-poetry run pytest tests/test_milvus_integration.py -v
+MILVUS_PORT=17530 poetry run pytest tests/integration/ -v
 
 # Or run specific tests
-poetry run pytest tests/test_milvus_integration.py::test_embedding_persisted_to_milvus -v
-poetry run pytest tests/test_milvus_integration.py::test_embedding_id_in_neo4j -v
+MILVUS_PORT=17530 poetry run pytest tests/integration/test_milvus_persist_rowcount.py -v
+MILVUS_PORT=17530 poetry run pytest tests/integration/test_milvus_dim_recreate.py -v
 ```
 
 ### 5. Cleanup
 
 ```bash
-docker compose -f tests/e2e/stack/hermes/docker-compose.test.yml down -v
+docker compose -f containers/docker-compose.test.yml down -v
 ```
 
 ## Manual Testing Steps

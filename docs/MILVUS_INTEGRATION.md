@@ -15,7 +15,7 @@ Hermes now automatically persists text embeddings to Milvus when the `/embed_tex
 Configure Milvus connection via environment variables:
 
 ```bash
-# .env file or tests/e2e/stack/hermes/.env.test
+# .env file or containers/.env.test
 MILVUS_HOST=localhost
 MILVUS_PORT=19530
 MILVUS_COLLECTION_NAME=hermes_embeddings
@@ -41,13 +41,13 @@ For testing and development, use Docker Compose:
 
 ```bash
 # Start Milvus and dependencies
-docker compose -f tests/e2e/stack/hermes/docker-compose.test.yml up -d
+docker compose -f containers/docker-compose.test.yml up -d
 
 # Check status
 docker ps --filter "name=hermes-test-milvus"
 
 # Stop services
-docker compose -f tests/e2e/stack/hermes/docker-compose.test.yml down -v
+docker compose -f containers/docker-compose.test.yml down -v
 ```
 
 ### API Usage
@@ -119,10 +119,10 @@ docker run -d \
 
 ### Docker Compose
 
-The `tests/e2e/stack/hermes/docker-compose.test.yml` includes a complete Milvus stack:
+The `containers/docker-compose.test.yml` includes a complete Milvus stack:
 
 ```bash
-docker compose -f tests/e2e/stack/hermes/docker-compose.test.yml up -d
+docker compose -f containers/docker-compose.test.yml up -d
 ```
 
 ### Kubernetes
@@ -153,13 +153,13 @@ Integration tests require a running Milvus instance and ML dependencies:
 
 ```bash
 # Start Milvus
-docker compose -f tests/e2e/stack/hermes/docker-compose.test.yml up -d
+docker compose -f containers/docker-compose.test.yml up -d
 
 # Install ML dependencies
 pip install sentence-transformers
 
 # Run integration tests
-pytest tests/test_milvus_integration.py -v
+MILVUS_PORT=17530 pytest tests/integration/ -v
 ```
 
 ## Graceful Degradation

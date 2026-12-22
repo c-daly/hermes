@@ -6,6 +6,27 @@
 
 Hermes provides language processing services: speech-to-text, text-to-speech, embeddings, NLP, and an LLM gateway. All endpoints are stateless.
 
+### Conversation delivery
+
+The `/llm` gateway reads previously published Sophia context opportunistically
+from Redis. It uses `metadata.conversation_id`, then `metadata.session_id`, then
+the request ID to identify the conversation. The provider call and its response
+retain their existing API shape.
+
+Hermes delivers the received user turn, actual provider input (including the
+context generation and injected message), and returned assistant output as
+separate correlated experiences. Background extraction produces a distinct
+graph proposal for each source turn. Failed and empty extraction outcomes are
+recorded explicitly. Raw experience delivery is independent of extraction.
+
+The service submits versioned JSON envelopes to the existing
+`sophia:proposals:pending` Redis list. A lifespan-owned FIFO worker retries a
+serialized envelope with unchanged transport and event identifiers until Redis
+acknowledges it. Orderly shutdown attempts a bounded drain and logs unresolved
+event identifiers. Hermes holds pending sends in process memory; a process crash
+before Redis accepts a send can cause a delivery gap. Sophia owns durable
+experience admission, graph processing and publication of context generations.
+
 ## Quick Start
 
 ```bash

@@ -1,0 +1,404 @@
+"""Correlated turn delivery to Sophia over the existing Redis queue."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import time
+import uuid
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from typing import Any, Awaitable, Callable, Literal
+
+from hermes.context_cache import ContextCache
+from hermes.proposal_builder import ProposalBuilder
+
+logger = logging.getLogger(__name__)
+
+ExperienceKind = Literal[
+    "observation", "context", "output", "proposal", "processing_result"
+]
+
+
+def normalize_conversation_id(metadata: dict[str, Any], request_id: str) -> str:
+    """Prefer an explicit conversation identifier, then the legacy session ID."""
+    for key in ("conversation_id", "session_id"):
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return request_id
+
+
+@dataclass(frozen=True)
+class DeliveryEnvelope:
+    version: int
+    id: str
+    event_id: str
+    kind: Literal["experience", "proposal"]
+    experience_kind: ExperienceKind
+    conversation_id: str
+    request_id: str
+    source: Literal["hermes"]
+    role: str
+    occurred_at: str
+    produced_at: str | None
+    related_event_ids: list[str]
+    payload: dict[str, Any]
+    created_at: str
+    generation: str | None
+
+    def serialize(self) -> str:
+        return json.dumps(asdict(self), ensure_ascii=True, allow_nan=False)
+
+
+@dataclass(frozen=True)
+class TurnIdentity:
+    conversation_id: str
+    request_id: str
+    started_us: int
+    request_token: str
+
+    @classmethod
+    def create(
+        cls, request_id: str, metadata: dict[str, Any], started_us: int | None = None
+    ) -> TurnIdentity:
+        request_id = request_id.strip() or str(uuid.uuid4())
+        conversation_id = normalize_conversation_id(metadata, request_id)
+        canonical_pair = json.dumps(
+            [conversation_id, request_id], ensure_ascii=False, separators=(",", ":")
+        )
+        token = hashlib.sha256(canonical_pair.encode("utf-8")).hexdigest()
+        return cls(
+            conversation_id,
+            request_id,
+            started_us if started_us is not None else time.time_ns() // 1000,
+            token,
+        )
+
+    @property
+    def received_at(self) -> datetime:
+        return datetime.fromtimestamp(self.started_us / 1_000_000, UTC)
+
+    def event_id(self, stage: str) -> str:
+        return str(
+            uuid.uuid5(uuid.NAMESPACE_URL, f"hermes:{self.request_token}:{stage}")
+        )
+
+    def generation(self, role: Literal["user", "assistant"]) -> str:
+        stage = 0 if role == "user" else 1
+        return f"{self.started_us:020d}:{self.request_token}:{stage:02d}"
+
+    def envelope(
+        self,
+        stage: str,
+        experience_kind: ExperienceKind,
+        role: str,
+        payload: dict[str, Any],
+        *,
+        occurred_at: datetime,
+        produced_at: datetime | None = None,
+        related_event_ids: list[str] | None = None,
+        generation: str | None = None,
+    ) -> DeliveryEnvelope:
+        return DeliveryEnvelope(
+            version=1,
+            id=str(uuid.uuid4()),
+            event_id=self.event_id(stage),
+            kind="proposal" if experience_kind == "proposal" else "experience",
+            experience_kind=experience_kind,
+            conversation_id=self.conversation_id,
+            request_id=self.request_id,
+            source="hermes",
+            role=role,
+            occurred_at=occurred_at.isoformat(),
+            produced_at=produced_at.isoformat() if produced_at is not None else None,
+            related_event_ids=list(related_event_ids or []),
+            payload=payload,
+            created_at=datetime.now(UTC).isoformat(),
+            generation=generation,
+        )
+
+
+@dataclass(frozen=True)
+class PendingDelivery:
+    event_id: str
+    transport_id: str
+    serialized: str
+
+
+class DeliveryQueue:
+    """Supervise FIFO delivery and retry the exact envelope until Redis acknowledges it."""
+
+    def __init__(
+        self,
+        send: Callable[[str], Awaitable[int]],
+        *,
+        retry_delay: float = 0.1,
+        max_retry_delay: float = 2.0,
+        send_timeout: float = 1.0,
+    ) -> None:
+        self._send = send
+        self._retry_delay = retry_delay
+        self._max_retry_delay = max_retry_delay
+        self._send_timeout = send_timeout
+        self._queue: asyncio.Queue[PendingDelivery] = asyncio.Queue()
+        self._pending: dict[str, str] = {}
+        self._task: asyncio.Task[None] | None = None
+        self._accepting = True
+
+    def start(self) -> None:
+        if self._task is None:
+            self._task = asyncio.create_task(self._run(), name="experience-delivery")
+
+    def submit(self, envelope: DeliveryEnvelope) -> bool:
+        """Accept a serialized event locally without waiting on Redis."""
+        if not self._accepting or self._task is None or self._task.done():
+            logger.error(
+                "Experience delivery unavailable: event_id=%s", envelope.event_id
+            )
+            return False
+        if envelope.id in self._pending:
+            return True
+        try:
+            serialized = envelope.serialize()
+        except (TypeError, ValueError):
+            logger.error(
+                "Experience serialization failed: event_id=%s", envelope.event_id
+            )
+            return False
+        self._pending[envelope.id] = envelope.event_id
+        self._queue.put_nowait(
+            PendingDelivery(envelope.event_id, envelope.id, serialized)
+        )
+        return True
+
+    async def _run(self) -> None:
+        while True:
+            delivery = await self._queue.get()
+            delay = self._retry_delay
+            while True:
+                try:
+                    acknowledgement = await asyncio.wait_for(
+                        self._send(delivery.serialized), timeout=self._send_timeout
+                    )
+                    if acknowledgement < 1:
+                        raise RuntimeError("LPUSH did not acknowledge delivery")
+                except Exception as exc:
+                    logger.warning(
+                        "Experience delivery retry: event_id=%s error_type=%s",
+                        delivery.event_id,
+                        type(exc).__name__,
+                    )
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, self._max_retry_delay)
+                else:
+                    self._pending.pop(delivery.transport_id)
+                    self._queue.task_done()
+                    break
+
+    async def join(self) -> None:
+        """Wait for all currently accepted deliveries to be acknowledged."""
+        await self._queue.join()
+
+    async def close(self, timeout: float) -> list[str]:
+        """Attempt a bounded drain and report events without acknowledgements."""
+        self._accepting = False
+        if self._task is not None:
+            try:
+                await asyncio.wait_for(self.join(), timeout=timeout)
+            except TimeoutError:
+                pass
+            finally:
+                self._task.cancel()
+                await asyncio.gather(self._task, return_exceptions=True)
+        unresolved = list(self._pending.values())
+        if unresolved:
+            logger.error(
+                "Unacknowledged experience deliveries at shutdown: %s", unresolved
+            )
+        return unresolved
+
+
+class ExperienceProducer:
+    """Own delivery and independent graph extraction tasks for one lifespan."""
+
+    def __init__(self, cache: ContextCache, builder: ProposalBuilder) -> None:
+        self.cache = cache
+        self._builder = builder
+        self.delivery = DeliveryQueue(cache.send)
+        self._extractions: dict[asyncio.Task[None], str] = {}
+
+    def start(self) -> None:
+        self.delivery.start()
+
+    def emit(self, envelope: DeliveryEnvelope) -> bool:
+        return self.delivery.submit(envelope)
+
+    def extract(
+        self,
+        turn: TurnIdentity,
+        role: Literal["user", "assistant"],
+        text: str,
+        metadata: dict[str, Any],
+        source_event_id: str,
+        *,
+        provider: str = "unknown",
+        model: str = "unknown",
+    ) -> None:
+        task = asyncio.create_task(
+            self._extract(turn, role, text, metadata, source_event_id, provider, model),
+            name=f"proposal-{role}",
+        )
+        self._extractions[task] = turn.event_id(f"{role}-proposal")
+        task.add_done_callback(self._finish_extraction)
+
+    def _finish_extraction(self, task: asyncio.Task[None]) -> None:
+        event_id = self._extractions.pop(task, None)
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("Extraction task failed: event_id=%s", event_id)
+
+    async def _extract(
+        self,
+        turn: TurnIdentity,
+        role: Literal["user", "assistant"],
+        text: str,
+        metadata: dict[str, Any],
+        source_event_id: str,
+        provider: str,
+        model: str,
+    ) -> None:
+        stage = f"{role}-proposal"
+        generation = turn.generation(role)
+        related = [source_event_id]
+        try:
+            proposal = await self._builder.build(
+                text=text,
+                metadata={**metadata, "extraction_source": role},
+                correlation_id=turn.request_id,
+                llm_provider=provider,
+                model=model,
+            )
+            now = datetime.now(UTC)
+            envelope = turn.envelope(
+                stage,
+                "proposal",
+                role,
+                proposal,
+                occurred_at=now,
+                produced_at=now,
+                related_event_ids=related,
+                generation=generation,
+            )
+            proposal["proposal_id"] = envelope.event_id
+            proposal["correlation_id"] = turn.request_id
+            proposal["metadata"] = {
+                **(proposal.get("metadata") or {}),
+                "experience_delivery": {
+                    key: getattr(envelope, key)
+                    for key in (
+                        "event_id",
+                        "kind",
+                        "role",
+                        "conversation_id",
+                        "request_id",
+                        "occurred_at",
+                        "produced_at",
+                        "related_event_ids",
+                        "generation",
+                    )
+                },
+            }
+            if not self.emit(envelope):
+                self._extraction_failure(
+                    turn, role, text, related, "failed", "DeliveryRejected"
+                )
+                return
+            failures = proposal["metadata"].get("pipeline", {}).get("failures", [])
+            empty = not proposal.get("proposed_nodes") and not proposal.get(
+                "proposed_edges"
+            )
+            if failures or empty:
+                self.emit(
+                    turn.envelope(
+                        f"{role}-extraction-result",
+                        "processing_result",
+                        role,
+                        {
+                            "status": "failed" if failures else "empty",
+                            "stage": "extraction",
+                            "text": text,
+                            "failures": failures,
+                        },
+                        occurred_at=now,
+                        produced_at=now,
+                        related_event_ids=[source_event_id, envelope.event_id],
+                    )
+                )
+        except asyncio.CancelledError:
+            self._extraction_failure(turn, role, text, related, "cancelled", None)
+            raise
+        except Exception as exc:
+            self._extraction_failure(
+                turn, role, text, related, "failed", type(exc).__name__
+            )
+
+    def _extraction_failure(
+        self,
+        turn: TurnIdentity,
+        role: Literal["user", "assistant"],
+        text: str,
+        related: list[str],
+        status: Literal["failed", "cancelled"],
+        error_type: str | None,
+    ) -> None:
+        now = datetime.now(UTC)
+        logger.warning(
+            "Extraction %s: event_id=%s", status, turn.event_id(f"{role}-proposal")
+        )
+        self.emit(
+            turn.envelope(
+                f"{role}-extraction-result",
+                "processing_result",
+                role,
+                {
+                    "status": status,
+                    "stage": "extraction",
+                    "text": text,
+                    "error_type": error_type,
+                },
+                occurred_at=now,
+                produced_at=now,
+                related_event_ids=related,
+                generation=turn.generation(role) if status == "failed" else None,
+            )
+        )
+
+    async def finish_extractions(self) -> None:
+        if self._extractions:
+            await asyncio.gather(*self._extractions)
+
+    async def close(self, timeout: float = 5.0) -> list[str]:
+        """Give extraction and delivery bounded time to finish during shutdown."""
+        deadline = asyncio.get_running_loop().time() + timeout
+        if self._extractions:
+            _, pending = await asyncio.wait(self._extractions, timeout=timeout / 2)
+            for task in pending:
+                logger.warning(
+                    "Cancelling unfinished extraction: event_id=%s",
+                    self._extractions.get(task),
+                )
+                task.cancel()
+            if pending:
+                await asyncio.wait(pending, timeout=timeout / 4)
+        unresolved = list(self._extractions.values())
+        if unresolved:
+            logger.error("Unresolved extraction events at shutdown: %s", unresolved)
+        unresolved.extend(
+            await self.delivery.close(
+                max(0, deadline - asyncio.get_running_loop().time())
+            )
+        )
+        await self.cache.close()
+        return unresolved

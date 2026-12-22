@@ -6,9 +6,10 @@ This module contains the actual implementations for STT, TTS, NLP, and embedding
 import asyncio
 import logging
 import tempfile
+import threading
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, TypeVar
 
 from hermes import milvus_client
 from hermes.embedding_provider import get_embedding_provider
@@ -57,6 +58,18 @@ _whisper_model: Optional[Any] = None
 _tts_model: Optional[Any] = None
 _spacy_model: Optional[Any] = None
 _embedding_model: Optional[Any] = None
+_spacy_lock = threading.RLock()
+_Result = TypeVar("_Result")
+
+
+async def run_spacy_task(task: Callable[[], _Result]) -> _Result:
+    """Run local spaCy work off the event loop, serializing shared model access."""
+
+    def run_locked() -> _Result:
+        with _spacy_lock:
+            return task()
+
+    return await asyncio.to_thread(run_locked)
 
 
 def get_whisper_model() -> Any:
@@ -100,20 +113,21 @@ def get_spacy_model() -> Any:
         )
 
     global _spacy_model
-    if _spacy_model is None:
-        logger.info("Loading spaCy model...")
-        try:
-            _spacy_model = spacy.load("en_core_web_sm")
-        except OSError:
-            logger.warning("spaCy model not found, downloading en_core_web_sm...")
-            import subprocess
+    with _spacy_lock:
+        if _spacy_model is None:
+            logger.info("Loading spaCy model...")
+            try:
+                _spacy_model = spacy.load("en_core_web_sm")
+            except OSError:
+                logger.warning("spaCy model not found, downloading en_core_web_sm...")
+                import subprocess
 
-            subprocess.run(
-                ["python", "-m", "spacy", "download", "en_core_web_sm"], check=True
-            )
-            _spacy_model = spacy.load("en_core_web_sm")
-        logger.info("spaCy model loaded successfully")
-    return _spacy_model
+                subprocess.run(
+                    ["python", "-m", "spacy", "download", "en_core_web_sm"], check=True
+                )
+                _spacy_model = spacy.load("en_core_web_sm")
+            logger.info("spaCy model loaded successfully")
+        return _spacy_model
 
 
 def get_embedding_model() -> Any:
@@ -225,6 +239,10 @@ async def process_nlp(text: str, operations: List[str]) -> Dict[str, Any]:
     Returns:
         Dictionary with requested NLP results
     """
+    return await run_spacy_task(lambda: _process_nlp(text, operations))
+
+
+def _process_nlp(text: str, operations: List[str]) -> Dict[str, Any]:
     try:
         nlp = get_spacy_model()
         doc = nlp(text)

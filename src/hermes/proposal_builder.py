@@ -13,6 +13,10 @@ from datetime import UTC, datetime
 
 from hermes.combined_extractor import OpenAICombinedExtractor
 from hermes.embedding_provider import get_embedding_provider
+from hermes.extraction_outcomes import (
+    capture_extraction_failures,
+    record_extraction_failure,
+)
 from hermes.name_normalizer import (
     clean_entity_name,
     is_junk_entity_name,
@@ -115,9 +119,12 @@ class ProposalBuilder:
         proposal_id = str(uuid_mod.uuid4())
         now = datetime.now(UTC).isoformat()
 
-        with tracer.start_as_current_span(
-            "proposal_builder.build",
-            attributes={"proposal_id": proposal_id, "text_length": len(text)},
+        with (
+            capture_extraction_failures() as failures,
+            tracer.start_as_current_span(
+                "proposal_builder.build",
+                attributes={"proposal_id": proposal_id, "text_length": len(text)},
+            ),
         ):
             t0 = time.monotonic()
 
@@ -131,8 +138,10 @@ class ProposalBuilder:
                         entities,
                         raw_edges,
                     ) = await ner_provider.extract_entities_and_relations(text)
-                entities = normalize_entities(entities, text)
-                raw_edges = _normalize_edge_names(raw_edges, entities)
+                entities = await asyncio.to_thread(normalize_entities, entities, text)
+                raw_edges = await asyncio.to_thread(
+                    _normalize_edge_names, raw_edges, entities
+                )
                 t_ner = time.monotonic()
 
                 # All embeddings in parallel: entities + doc + edges
@@ -152,7 +161,7 @@ class ProposalBuilder:
                 # Step 1: NER
                 with tracer.start_as_current_span("proposal_builder.ner"):
                     entities = await self._run_ner(text)
-                entities = normalize_entities(entities, text)
+                entities = await asyncio.to_thread(normalize_entities, entities, text)
                 t_ner = time.monotonic()
 
                 # Step 2: relation extraction + entity/doc embeddings in parallel (legacy only)
@@ -166,7 +175,9 @@ class ProposalBuilder:
                     rel_task = self._run_relation_extraction(text, entities)
                     emb_task = self._run_batch_embed(embed_texts)
                     raw_edges, all_embeddings = await asyncio.gather(rel_task, emb_task)
-                raw_edges = _normalize_edge_names(raw_edges, entities)
+                raw_edges = await asyncio.to_thread(
+                    _normalize_edge_names, raw_edges, entities
+                )
                 t_rel = time.monotonic()
 
                 # Step 3: edge embeddings (needs relation results)
@@ -177,6 +188,7 @@ class ProposalBuilder:
             # Unpack embeddings: first N are entities, last one is document
             entity_embeddings = all_embeddings[: len(entities)]
             if len(entity_embeddings) != len(entities):
+                record_extraction_failure("entity_embedding", "CountMismatch")
                 logger.warning(
                     "Entity embedding count mismatch: %d entities vs %d embeddings",
                     len(entities),
@@ -187,6 +199,8 @@ class ProposalBuilder:
                 if len(all_embeddings) > len(entities)
                 else None
             )
+            if doc_embedding_result is None:
+                record_extraction_failure("document_embedding", "MissingEmbedding")
 
             # Assemble proposed_nodes with their embeddings
             proposed_nodes = []
@@ -212,6 +226,8 @@ class ProposalBuilder:
                 entity_count=len(proposed_nodes),
                 edge_count=len(proposed_edges),
             )
+            if failures:
+                pipeline["failures"] = failures
 
             # Merge pipeline into metadata (preserving existing keys)
             enriched_metadata = dict(metadata) if metadata else {}
@@ -280,7 +296,8 @@ class ProposalBuilder:
             provider = get_ner_provider()
             entities = await provider.extract_entities(text)
             return entities or []
-        except Exception:
+        except Exception as exc:
+            record_extraction_failure("ner", type(exc).__name__)
             logger.warning("NER extraction failed, returning empty entities")
             return []
 
@@ -293,7 +310,8 @@ class ProposalBuilder:
         try:
             extractor = get_relation_extractor()
             return await extractor.extract(text, entities)
-        except Exception:
+        except Exception as exc:
+            record_extraction_failure("relation", type(exc).__name__)
             logger.warning("Relation extraction failed, returning no edges")
             return []
 
@@ -303,7 +321,8 @@ class ProposalBuilder:
             return []
         try:
             return await generate_embeddings_batch(texts)
-        except Exception:
+        except Exception as exc:
+            record_extraction_failure("embedding", type(exc).__name__)
             logger.warning("Batch embedding failed")
             return []
 
@@ -318,13 +337,15 @@ class ProposalBuilder:
         ]
         try:
             embeddings = await generate_embeddings_batch(phrases)
-        except Exception:
+        except Exception as exc:
+            record_extraction_failure("edge_embedding", type(exc).__name__)
             logger.warning(
                 "Batch edge embedding failed, returning edges without embeddings"
             )
             return raw_edges
 
         if len(embeddings) != len(raw_edges):
+            record_extraction_failure("edge_embedding", "CountMismatch")
             logger.warning(
                 "Edge embedding count mismatch: %d edges vs %d embeddings",
                 len(raw_edges),

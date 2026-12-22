@@ -1,17 +1,13 @@
-"""Redis-backed cache for Sophia context and proposal queue.
+"""Redis transport for Sophia's contextual responses and pending experiences."""
 
-Provides a non-blocking path for the /llm endpoint: read cached context
-from a prior Sophia processing turn instead of calling Sophia synchronously,
-and enqueue new proposals for background processing.
-"""
-
+import asyncio
 import json
 import logging
-import uuid
-from datetime import UTC, datetime
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Literal, cast
 
-import redis
+import redis.asyncio as redis
+from redis.exceptions import RedisError
 
 try:
     from logos_config import RedisConfig  # type: ignore[attr-defined]
@@ -28,56 +24,67 @@ except (ImportError, AttributeError):
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class ContextSnapshot:
+    items: list[dict[str, Any]] = field(default_factory=list)
+    generation: str | None = None
+    status: Literal["hit", "miss", "unavailable", "not_requested"] = "miss"
+
+
 class ContextCache:
-    """Redis-backed cache for Sophia context and proposal queue."""
+    """Read context opportunistically and deliver versioned queue entries.
+
+    Construction performs no network I/O. The asynchronous Redis client can
+    reconnect after an initial connection failure or a later interruption.
+    """
 
     QUEUE_KEY = "sophia:proposals:pending"
     CONTEXT_PREFIX = "sophia:context:"
+    GENERATION_PREFIX = "sophia:context-generation:"
 
-    def __init__(self, redis_config: RedisConfig):
+    def __init__(self, redis_config: RedisConfig, read_timeout: float = 0.2) -> None:
+        self._redis = redis.from_url(
+            redis_config.url, socket_connect_timeout=0.5, socket_timeout=0.5
+        )
+        self._read_timeout = read_timeout
+
+    async def read_context(self, conversation_id: str) -> ContextSnapshot:
+        """Read context and its generation atomically within a bounded deadline."""
         try:
-            self._redis: Optional[redis.Redis] = redis.from_url(redis_config.url)
-            self._redis.ping()
-            self._available = True
-            logger.info("Context cache connected to Redis")
-        except (redis.RedisError, ConnectionError) as e:
-            logger.warning(f"Redis unavailable for context cache: {e}")
-            self._redis = None
-            self._available = False
-
-    @property
-    def available(self) -> bool:
-        return self._available
-
-    def get_context(self, conversation_id: str) -> list[dict]:
-        """Return cached Sophia context for *conversation_id*, or ``[]``."""
-        if not self._available or not self._redis:
-            return []
-        try:
-            raw = self._redis.get(f"{self.CONTEXT_PREFIX}{conversation_id}")
-            if raw:
-                result: list[dict] = json.loads(raw)  # type: ignore[arg-type]
-                return result
-        except (redis.RedisError, json.JSONDecodeError) as e:
-            logger.debug(f"Context cache read failed: {e}")
-        return []
-
-    def enqueue_proposal(
-        self, proposal: dict, conversation_id: str | None = None
-    ) -> None:
-        """Push a proposal onto the Redis queue for background Sophia processing."""
-        if not self._available or not self._redis:
-            return
-        try:
-            message = json.dumps(
-                {
-                    "id": f"pq-{uuid.uuid4()}",
-                    "payload": proposal,
-                    "conversation_id": conversation_id,
-                    "attempts": 0,
-                    "created_at": datetime.now(UTC).isoformat(),
-                }
+            raw, generation = await asyncio.wait_for(
+                self._redis.mget(
+                    [
+                        f"{self.CONTEXT_PREFIX}{conversation_id}",
+                        f"{self.GENERATION_PREFIX}{conversation_id}",
+                    ]
+                ),
+                timeout=self._read_timeout,
             )
-            self._redis.lpush(self.QUEUE_KEY, message)
-        except (redis.RedisError, TypeError) as e:
-            logger.warning(f"Failed to enqueue proposal: {e}")
+            if raw is None:
+                return ContextSnapshot()
+            items = json.loads(raw)
+            if not isinstance(items, list) or not all(
+                isinstance(item, dict) for item in items
+            ):
+                raise ValueError("invalid context list")
+            if isinstance(generation, bytes):
+                generation = generation.decode("utf-8")
+            if generation is not None and not isinstance(generation, str):
+                raise ValueError("invalid context generation")
+            return ContextSnapshot(items, generation, "hit")
+        except (RedisError, OSError, TimeoutError, ValueError, TypeError) as exc:
+            logger.debug("Context cache read failed: %s", type(exc).__name__)
+            return ContextSnapshot(status="unavailable")
+
+    async def get_context(self, conversation_id: str) -> list[dict[str, Any]]:
+        """Return only the context items for callers that do not need provenance."""
+        return (await self.read_context(conversation_id)).items
+
+    async def send(self, serialized_envelope: str) -> int:
+        """Push one already serialized envelope; failures propagate to the retry owner."""
+        return await cast(
+            Awaitable[int], self._redis.lpush(self.QUEUE_KEY, serialized_envelope)
+        )
+
+    async def close(self) -> None:
+        await self._redis.aclose()

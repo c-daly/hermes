@@ -1,6 +1,6 @@
 # Lightweight Dockerfile for Hermes API (without ML dependencies)
 # Useful for development or when only API validation is needed
-FROM python:3.11-slim
+FROM ghcr.io/c-daly/logos-foundry:0.7.6@sha256:53fada96828f1846880867f42e5030e85154e39050e170478e4360fc364d08a4
 
 # Add metadata labels following OCI standards
 LABEL org.opencontainers.image.title="Hermes API (Lightweight)" \
@@ -8,11 +8,6 @@ LABEL org.opencontainers.image.title="Hermes API (Lightweight)" \
       org.opencontainers.image.vendor="Project LOGOS Team" \
       org.opencontainers.image.source="https://github.com/c-daly/hermes" \
       org.opencontainers.image.licenses="MIT"
-
-# Install minimal runtime dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user for security
 RUN useradd -m -u 1000 -s /bin/bash hermes && \
@@ -22,14 +17,12 @@ RUN useradd -m -u 1000 -s /bin/bash hermes && \
 # Set working directory
 WORKDIR /app
 
-# Copy dependency files
-COPY --chown=hermes:hermes pyproject.toml .
-
-# Install only core dependencies (no ML)
-RUN pip install --no-cache-dir ".[dev]"
-
-# Copy application source code
+# Copy the pinned dependency inputs and application source
+COPY --chown=hermes:hermes pyproject.toml poetry.lock README.md ./
 COPY --chown=hermes:hermes src/ src/
+
+# Use ordinary runtime dependencies and telemetry, without ML extras.
+RUN poetry install --only main --extras otel --no-interaction --no-ansi
 
 # Switch to non-root user for security
 USER hermes

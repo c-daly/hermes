@@ -16,6 +16,8 @@ services:
       # Mount source code for live reloading
       - ./src:/app/src:ro
     environment:
+      - HERMES_API_KEY=${HERMES_API_KEY-}
+      - HERMES_API_TOKEN=${HERMES_API_TOKEN-}
       - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT-}
       - OTEL_SDK_DISABLED=${OTEL_SDK_DISABLED:-false}
       - OTEL_CONSOLE_EXPORT=${OTEL_CONSOLE_EXPORT:-false}

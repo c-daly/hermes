@@ -166,14 +166,17 @@ def test_correlation_retains_the_originating_trace_context():
 
 
 @pytest.mark.asyncio
-async def test_authenticated_read_routes_without_sophia(monkeypatch):
+@pytest.mark.parametrize("token_variable", ("HERMES_API_KEY", "HERMES_API_TOKEN"))
+async def test_authenticated_read_routes_without_sophia(monkeypatch, token_variable):
     capture = CognitiveInspection()
     capture.capture_delivery(
         DeliveryIdentity.from_envelope(observation("request")),
         "rejected",
         reason="queue unavailable",
     )
-    monkeypatch.setenv("HERMES_API_KEY", "local-inspection-secret")
+    monkeypatch.delenv("HERMES_API_KEY", raising=False)
+    monkeypatch.delenv("HERMES_API_TOKEN", raising=False)
+    monkeypatch.setenv(token_variable, "local-inspection-secret")
     monkeypatch.setattr(
         main.app.state,
         "experience_producer",

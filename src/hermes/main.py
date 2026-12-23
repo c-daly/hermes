@@ -8,6 +8,7 @@ import asyncio
 import importlib.util
 import json
 import logging
+import secrets
 import os
 import threading
 import time
@@ -19,14 +20,16 @@ from typing import Any, Dict, List, Literal, Optional
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 
 # Load .env early so all module-level config reads see the values.
 load_dotenv()
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
+from logos_observability.cognition import InspectionPage, InspectionRecord
 
 try:
     from logos_config import get_env_value
@@ -73,9 +76,15 @@ except ImportError:
 
 
 try:
-    from logos_observability import get_tracer, setup_telemetry  # noqa: E402
-    from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor  # noqa: E402
+    from logos_observability import (  # noqa: E402
+        flush_telemetry,
+        get_tracer,
+        setup_service_telemetry,
+    )
     from opentelemetry.trace import StatusCode  # noqa: E402
+    from opentelemetry.trace.propagation.tracecontext import (
+        TraceContextTextMapPropagator,
+    )
 
     _OTEL_AVAILABLE = True
 except ImportError:
@@ -109,10 +118,15 @@ except ImportError:
         """Return no-op tracer when OTel is not installed."""
         return _NoopTracer()
 
-    setup_telemetry = None  # type: ignore[assignment]
-    FastAPIInstrumentor = None  # type: ignore[assignment,misc]
+    setup_service_telemetry = None  # type: ignore[assignment]
+    flush_telemetry = None  # type: ignore[assignment]
     StatusCode = SimpleNamespace(ERROR=None, OK=None)  # type: ignore[assignment,misc]
     _OTEL_AVAILABLE = False
+
+try:
+    from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+except ImportError:
+    FastAPIInstrumentor = None  # type: ignore[assignment,misc]
 
 try:
     from logos_test_utils import setup_logging  # type: ignore[import-not-found]
@@ -376,25 +390,21 @@ _relation_registry_redis_client = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):  # type: ignore
     """Lifespan event handler for application startup and shutdown."""
-    # Startup
-    # Initialize OpenTelemetry
-    if _OTEL_AVAILABLE:
-        otlp_endpoint = get_env_value("OTEL_EXPORTER_OTLP_ENDPOINT")
-        setup_telemetry(
-            service_name=get_env_value("OTEL_SERVICE_NAME", default="hermes")
-            or "hermes",
-            export_to_console=(
-                get_env_value("OTEL_CONSOLE_EXPORT", default="false") or "false"
-            ).lower()
-            == "true",
-            otlp_endpoint=otlp_endpoint,
-        )
-        logger.info(
-            "OpenTelemetry initialized",
-            extra={"otlp_endpoint": otlp_endpoint or "none"},
-        )
-    else:
-        logger.info("OpenTelemetry not available, skipping initialization")
+    try:
+        if _OTEL_AVAILABLE:
+            setup_service_telemetry("hermes")
+            if FastAPIInstrumentor is None:
+                logger.warning("FastAPI telemetry instrumentation unavailable")
+        async with _service_lifespan(app):
+            yield
+    finally:
+        if _OTEL_AVAILABLE:
+            await asyncio.to_thread(flush_telemetry)
+
+
+@asynccontextmanager
+async def _service_lifespan(app: FastAPI):  # type: ignore
+    """Own the Redis and Milvus components for one application lifespan."""
     logger.info("Starting Hermes API...")
     # Initialize Milvus connection and collection
     milvus_client.initialize_milvus()
@@ -538,7 +548,7 @@ app = FastAPI(
     description="Stateless language & embedding tools for Project LOGOS",
     lifespan=lifespan,
 )
-if _OTEL_AVAILABLE:
+if _OTEL_AVAILABLE and FastAPIInstrumentor is not None:
     FastAPIInstrumentor.instrument_app(app)
 
 raw_origins = get_env_value("HERMES_CORS_ORIGINS", default="*") or "*"
@@ -557,6 +567,102 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(RequestIDMiddleware)
+
+
+_inspection_bearer = HTTPBearer(auto_error=False)
+
+
+def _authorize_inspection(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_inspection_bearer),
+) -> None:
+    # Ordinary Hermes endpoints retain their existing access semantics. Raw
+    # prepared provider material is accessible only through these token-gated reads.
+    if credentials is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Cognitive inspection authorization required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    token = get_env_value("HERMES_API_KEY") or get_env_value("HERMES_API_TOKEN")
+    if not token:
+        raise HTTPException(
+            status_code=503, detail="Cognitive inspection authorization unavailable"
+        )
+    if not secrets.compare_digest(credentials.credentials.encode(), token.encode()):
+        raise HTTPException(
+            status_code=403, detail="Invalid cognitive inspection authorization"
+        )
+
+
+@app.get(
+    "/diagnostics/cognition/timeline",
+    response_model=InspectionPage,
+    operation_id="listCognitiveTimeline",
+    dependencies=[Depends(_authorize_inspection)],
+)
+async def cognitive_timeline(
+    request: Request,
+    life_id: str | None = Query(default=None, min_length=1),
+    conversation_id: str | None = Query(default=None, min_length=1),
+    request_id: str | None = Query(default=None, min_length=1),
+    after_sequence: int | None = Query(default=None, ge=0),
+    cursor: str | None = Query(default=None, min_length=1, max_length=4096),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> InspectionPage:
+    if life_id is not None or after_sequence is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="Hermes inspection uses conversation/request filters and producer cursors; life and sequence are owned by Sophia",
+        )
+    producer: ExperienceProducer | None = getattr(
+        request.app.state, "experience_producer", None
+    )
+    if producer is None:
+        return InspectionPage(
+            availability="unavailable", reason="Hermes experience producer unavailable"
+        )
+    try:
+        return producer.inspection.timeline(
+            conversation_id=conversation_id,
+            request_id=request_id,
+            cursor=cursor,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422, detail="Invalid inspection cursor or scope"
+        ) from exc
+
+
+@app.get(
+    "/diagnostics/cognition/events/{record_id}",
+    response_model=InspectionRecord,
+    operation_id="getCognitiveEvent",
+    dependencies=[Depends(_authorize_inspection)],
+)
+async def cognitive_event(
+    request: Request,
+    record_id: str,
+    life_id: str | None = Query(default=None, min_length=1),
+) -> InspectionRecord:
+    if life_id is not None:
+        raise HTTPException(
+            status_code=422, detail="Hermes producer records have no life scope"
+        )
+    producer: ExperienceProducer | None = getattr(
+        request.app.state, "experience_producer", None
+    )
+    if producer is None:
+        raise HTTPException(
+            status_code=503, detail="Hermes experience producer unavailable"
+        )
+    record = producer.inspection.event(record_id)
+    if record is None:
+        raise HTTPException(
+            status_code=404, detail="Inspection record unavailable in current capture"
+        )
+    return record
+
 
 # Mount static files for test UI
 static_dir = Path(__file__).parent / "static"
@@ -1048,6 +1154,8 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                 ctx_metadata,
                 getattr(http_request.state, "started_us", None),
             )
+            span.set_attribute("logos.request_id", turn.request_id[:128])
+            span.set_attribute("logos.conversation_id", turn.conversation_id[:128])
             ctx_metadata["conversation_id"] = turn.conversation_id
             producer: ExperienceProducer | None = getattr(
                 http_request.app.state, "experience_producer", None
@@ -1091,6 +1199,9 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                         )
 
             context_msg = _build_context_message(snapshot.items)
+            span.set_attribute("delivery.context_status", snapshot.status)
+            if snapshot.generation is not None:
+                span.set_attribute("delivery.generation", snapshot.generation)
             if context_msg and user_index is not None:
                 span.set_attribute("llm.sophia_context_items", len(snapshot.items))
                 normalized_messages.insert(
@@ -1135,6 +1246,7 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                     produced_at=now,
                     related_event_ids=source_ids,
                 )
+                producer.inspection.capture_context(context_event, applied)
                 producer.require(context_event)
                 context_recorded = True
                 source_ids.append(context_event.event_id)
@@ -1391,12 +1503,15 @@ async def ingest_media(
             if question:
                 data["question"] = question
 
+            headers = {"Authorization": f"Bearer {sophia_token}"}
+            if _OTEL_AVAILABLE:
+                TraceContextTextMapPropagator().inject(headers)
             async with httpx.AsyncClient(timeout=60.0) as client:
                 response = await client.post(
                     f"{sophia_url}/ingest/media",
                     files=files,
                     data=data,
-                    headers={"Authorization": f"Bearer {sophia_token}"},
+                    headers=headers,
                 )
                 response.raise_for_status()
                 sophia_result = response.json()

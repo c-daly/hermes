@@ -55,6 +55,23 @@ inside it treated as data. Malformed associations are omitted from the rendered
 message. Provider-context records retain the received context list and the
 exact injected message for audit.
 
+### Cognitive inspection
+
+`GET /diagnostics/cognition/timeline` and `GET
+/diagnostics/cognition/events/{record_id}` expose bounded, process-local producer
+observations with a bearer token configured through `HERMES_API_KEY` (or
+`HERMES_API_TOKEN`). The timeline accepts conversation and request filters and an
+opaque continuation cursor. Selecting a provider context record retrieves the
+actual prepared provider input when captured within the size limit. References
+to cached material retain their provenance, including whether the context was
+available, independently of the prepared input.
+
+Delivery observations distinguish local queue acceptance, retry, rejection,
+Redis acknowledgement and unfinished shutdown deliveries. Sophia's journal
+supplies durable admission evidence. Capture is limited to the current Hermes
+lifespan, with explicit eviction and omission indicators. The read paths remain
+available when Redis or Sophia is unreachable.
+
 ## Quick Start
 
 ```bash
@@ -114,6 +131,20 @@ Models download on first use. Without ML extras, endpoints return informative er
 | `MILVUS_HOST` | localhost | Milvus server host |
 | `MILVUS_PORT` | 19530 | Milvus gRPC port |
 | `OPENAI_API_KEY` | - | For LLM gateway |
+
+### Observability
+
+The API uses Foundry traces and metrics with the shared
+[logos-otel](https://github.com/c-daly/logos-otel) collector. Host launches use
+`http://localhost:4317` by default. For Docker, configure
+`OTEL_EXPORTER_OTLP_ENDPOINT` with a reachable collector gRPC address and
+`OTEL_SDK_DISABLED=false`. An empty endpoint disables network export.
+`OTEL_SDK_DISABLED=true` disables SDK initialization. The shared collector has
+an independent lifecycle.
+
+Delivery spans carry request, conversation and event identifiers, queue delay
+and retry attempts. The LLM span records context availability and the generation
+observed by that turn.
 
 ## Documentation
 

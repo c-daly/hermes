@@ -8,6 +8,7 @@ import asyncio
 import importlib.util
 import json
 import logging
+import secrets
 import os
 import threading
 import time
@@ -19,14 +20,16 @@ from typing import Any, Dict, List, Literal, Optional
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 
 # Load .env early so all module-level config reads see the values.
 load_dotenv()
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
+from logos_observability.cognition import InspectionPage, InspectionRecord
 
 try:
     from logos_config import get_env_value
@@ -557,6 +560,102 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(RequestIDMiddleware)
+
+
+_inspection_bearer = HTTPBearer(auto_error=False)
+
+
+def _authorize_inspection(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_inspection_bearer),
+) -> None:
+    # Ordinary Hermes endpoints retain their existing access semantics. Raw
+    # prepared provider material is accessible only through these token-gated reads.
+    if credentials is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Cognitive inspection authorization required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    token = get_env_value("HERMES_API_KEY") or get_env_value("HERMES_API_TOKEN")
+    if not token:
+        raise HTTPException(
+            status_code=503, detail="Cognitive inspection authorization unavailable"
+        )
+    if not secrets.compare_digest(credentials.credentials.encode(), token.encode()):
+        raise HTTPException(
+            status_code=403, detail="Invalid cognitive inspection authorization"
+        )
+
+
+@app.get(
+    "/diagnostics/cognition/timeline",
+    response_model=InspectionPage,
+    operation_id="listCognitiveTimeline",
+    dependencies=[Depends(_authorize_inspection)],
+)
+async def cognitive_timeline(
+    request: Request,
+    life_id: str | None = Query(default=None, min_length=1),
+    conversation_id: str | None = Query(default=None, min_length=1),
+    request_id: str | None = Query(default=None, min_length=1),
+    after_sequence: int | None = Query(default=None, ge=0),
+    cursor: str | None = Query(default=None, min_length=1, max_length=4096),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> InspectionPage:
+    if life_id is not None or after_sequence is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="Hermes inspection uses conversation/request filters and producer cursors; life and sequence are owned by Sophia",
+        )
+    producer: ExperienceProducer | None = getattr(
+        request.app.state, "experience_producer", None
+    )
+    if producer is None:
+        return InspectionPage(
+            availability="unavailable", reason="Hermes experience producer unavailable"
+        )
+    try:
+        return producer.inspection.timeline(
+            conversation_id=conversation_id,
+            request_id=request_id,
+            cursor=cursor,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422, detail="Invalid inspection cursor or scope"
+        ) from exc
+
+
+@app.get(
+    "/diagnostics/cognition/events/{record_id}",
+    response_model=InspectionRecord,
+    operation_id="getCognitiveEvent",
+    dependencies=[Depends(_authorize_inspection)],
+)
+async def cognitive_event(
+    request: Request,
+    record_id: str,
+    life_id: str | None = Query(default=None, min_length=1),
+) -> InspectionRecord:
+    if life_id is not None:
+        raise HTTPException(
+            status_code=422, detail="Hermes producer records have no life scope"
+        )
+    producer: ExperienceProducer | None = getattr(
+        request.app.state, "experience_producer", None
+    )
+    if producer is None:
+        raise HTTPException(
+            status_code=503, detail="Hermes experience producer unavailable"
+        )
+    record = producer.inspection.event(record_id)
+    if record is None:
+        raise HTTPException(
+            status_code=404, detail="Inspection record unavailable in current capture"
+        )
+    return record
+
 
 # Mount static files for test UI
 static_dir = Path(__file__).parent / "static"
@@ -1135,6 +1234,7 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                     produced_at=now,
                     related_event_ids=source_ids,
                 )
+                producer.inspection.capture_context(context_event, applied)
                 producer.require(context_event)
                 context_recorded = True
                 source_ids.append(context_event.event_id)

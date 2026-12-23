@@ -466,6 +466,16 @@ async def test_context_rejection_skips_provider_call(producer_fixture):
     await drain(producer)
     assert any(event["experience_kind"] == "observation" for event in events)
     assert not any(event["experience_kind"] == "output" for event in events)
+    records = producer.inspection.timeline(
+        conversation_id=None, request_id="overload-context", cursor=None, limit=100
+    ).records
+    context_records = [
+        record
+        for record in records
+        if record.correlation.event_id == turn.event_id("provider-context")
+    ]
+    assert [record.outcome for record in context_records] == ["prepared", "rejected"]
+    assert context_records[1].reason == "pending byte capacity exhausted"
 
 
 @pytest.mark.asyncio
@@ -733,6 +743,7 @@ async def test_provider_preparation_records_graph_and_attributed_recall(
     cache.read_context.return_value = ContextSnapshot(items, "prior-generation", "hit")
     monkeypatch.setattr(main, "generate_llm_response", services.generate_llm_response)
     monkeypatch.setattr(llm, "_get_provider", lambda _: llm.EchoProvider("echo-model"))
+    monkeypatch.setenv("HERMES_API_KEY", "inspection-test-key")
 
     response = await client.post(
         "/llm", json={"prompt": "What was mentioned?", "provider": "echo"}
@@ -745,6 +756,35 @@ async def test_provider_preparation_records_graph_and_attributed_recall(
     assert recorded["provider_request_prepared"] is True
     assert recorded["context"] == items
     assert recorded["context_generation"] == "prior-generation"
+    timeline = await client.get(
+        "/diagnostics/cognition/timeline",
+        headers={"Authorization": "Bearer inspection-test-key"},
+        params={"request_id": response.headers["X-Request-ID"]},
+    )
+    assert timeline.status_code == 200
+    prepared = next(
+        record
+        for record in timeline.json()["records"]
+        if record["detail"]["kind"] == "context"
+    )
+    assert prepared["detail"]["prepared_input"] is None
+    detail_response = await client.get(
+        f"/diagnostics/cognition/events/{prepared['record_id']}",
+        headers={"Authorization": "Bearer inspection-test-key"},
+    )
+    assert detail_response.status_code == 200
+    detail = detail_response.json()["detail"]
+    assert detail["disposition"] == "prepared"
+    assert detail["status"] == "hit"
+    assert detail["generation"] == "prior-generation"
+    assert detail["prepared_input"]["messages"] == recorded["messages"]
+    assert detail["prepared_input"]["model"] == recorded["model"]
+    output = next(
+        record
+        for record in timeline.json()["records"]
+        if record["outcome"] == "provider_response"
+    )
+    assert output["detail"]["response_id"] == response.json()["id"]
     assert recorded["messages"][-1] == {
         "role": "user",
         "content": "What was mentioned?",

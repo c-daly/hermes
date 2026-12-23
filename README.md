@@ -55,6 +55,23 @@ inside it treated as data. Malformed associations are omitted from the rendered
 message. Provider-context records retain the received context list and the
 exact injected message for audit.
 
+### Cognitive inspection
+
+`GET /diagnostics/cognition/timeline` and `GET
+/diagnostics/cognition/events/{record_id}` expose bounded, process-local producer
+observations with a bearer token configured through `HERMES_API_KEY` (or
+`HERMES_API_TOKEN`). The timeline accepts conversation and request filters and an
+opaque continuation cursor. Selecting a provider context record retrieves the
+actual prepared provider input when captured within the size limit. References
+to cached material retain their provenance, including whether the context was
+available, independently of the prepared input.
+
+Delivery observations distinguish local queue acceptance, retry, rejection,
+Redis acknowledgement and unfinished shutdown deliveries. Sophia's journal
+supplies durable admission evidence. Capture is limited to the current Hermes
+lifespan, with explicit eviction and omission indicators. The read paths remain
+available when Redis or Sophia is unreachable.
+
 ## Quick Start
 
 ```bash

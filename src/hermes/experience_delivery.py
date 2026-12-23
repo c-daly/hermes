@@ -14,6 +14,7 @@ from typing import Any, Awaitable, Callable, Literal
 
 from logos_config import get_env_value
 
+from hermes.cognitive_inspection import CognitiveInspection, DeliveryIdentity
 from hermes.context_cache import ContextCache
 from hermes.proposal_builder import ProposalBuilder
 
@@ -135,8 +136,7 @@ class TurnIdentity:
 
 @dataclass(frozen=True)
 class PendingDelivery:
-    event_id: str
-    transport_id: str
+    identity: DeliveryIdentity
     serialized: str
     size_bytes: int
 
@@ -152,6 +152,7 @@ class DeliveryQueue:
         max_retry_delay: float = 2.0,
         send_timeout: float = 1.0,
         max_pending_bytes: int = DEFAULT_PENDING_BYTES,
+        inspection: CognitiveInspection | None = None,
     ) -> None:
         if max_pending_bytes <= 0:
             raise ValueError("max_pending_bytes must be positive")
@@ -160,11 +161,12 @@ class DeliveryQueue:
         self._max_retry_delay = max_retry_delay
         self._send_timeout = send_timeout
         self._queue: asyncio.Queue[PendingDelivery] = asyncio.Queue()
-        self._pending: dict[str, str] = {}
+        self._pending: dict[str, DeliveryIdentity] = {}
         self._pending_bytes = 0
         self._max_pending_bytes = max_pending_bytes
         self._task: asyncio.Task[None] | None = None
         self._accepting = True
+        self._inspection = inspection
 
     def start(self) -> None:
         if self._task is None:
@@ -177,16 +179,20 @@ class DeliveryQueue:
 
     def submit(self, envelope: DeliveryEnvelope) -> bool:
         """Accept a serialized event locally without waiting on Redis."""
+        identity = DeliveryIdentity.from_envelope(envelope)
         if not self._accepting or self._task is None or self._task.done():
+            self._observe(identity, "rejected", reason="delivery unavailable")
             logger.error(
                 "Experience delivery unavailable: event_id=%s", envelope.event_id
             )
             return False
         if envelope.id in self._pending:
+            self._observe(identity, "already_pending")
             return True
         try:
             serialized = envelope.serialize()
         except (TypeError, ValueError):
+            self._observe(identity, "rejected", reason="serialization failed")
             logger.error(
                 "Experience serialization failed: event_id=%s", envelope.event_id
             )
@@ -195,6 +201,9 @@ class DeliveryQueue:
             serialized
         )  # serialize() emits ASCII JSON, one byte per character.
         if size_bytes > self._max_pending_bytes - self._pending_bytes:
+            self._observe(
+                identity, "rejected", reason="pending byte capacity exhausted"
+            )
             logger.error(
                 "Experience delivery capacity exhausted: event_id=%s event_bytes=%d pending_bytes=%d limit_bytes=%d",
                 envelope.event_id,
@@ -203,18 +212,32 @@ class DeliveryQueue:
                 self._max_pending_bytes,
             )
             return False
-        self._pending[envelope.id] = envelope.event_id
+        self._pending[envelope.id] = identity
         self._pending_bytes += size_bytes
-        self._queue.put_nowait(
-            PendingDelivery(envelope.event_id, envelope.id, serialized, size_bytes)
-        )
+        self._queue.put_nowait(PendingDelivery(identity, serialized, size_bytes))
+        self._observe(identity, "queued")
         return True
+
+    def _observe(
+        self,
+        identity: DeliveryIdentity,
+        outcome: str,
+        *,
+        attempt: int | None = None,
+        reason: str | None = None,
+    ) -> None:
+        if self._inspection is not None:
+            self._inspection.capture_delivery(
+                identity, outcome, attempt=attempt, reason=reason
+            )
 
     async def _run(self) -> None:
         while True:
             delivery = await self._queue.get()
             delay = self._retry_delay
+            attempt = 0
             while True:
+                attempt += 1
                 try:
                     acknowledgement = await asyncio.wait_for(
                         self._send(delivery.serialized), timeout=self._send_timeout
@@ -224,15 +247,24 @@ class DeliveryQueue:
                 except Exception as exc:
                     logger.warning(
                         "Experience delivery retry: event_id=%s error_type=%s",
-                        delivery.event_id,
+                        delivery.identity.event_id,
                         type(exc).__name__,
+                    )
+                    self._observe(
+                        delivery.identity,
+                        "retry",
+                        attempt=attempt,
+                        reason=type(exc).__name__,
                     )
                     await asyncio.sleep(delay)
                     delay = min(delay * 2, self._max_retry_delay)
                 else:
-                    self._pending.pop(delivery.transport_id)
+                    self._pending.pop(delivery.identity.transport_id)
                     self._pending_bytes -= delivery.size_bytes
                     self._queue.task_done()
+                    self._observe(
+                        delivery.identity, "redis_acknowledged", attempt=attempt
+                    )
                     break
             # Do not retain the last acknowledged payload while waiting for new work.
             del delivery
@@ -252,7 +284,11 @@ class DeliveryQueue:
             finally:
                 self._task.cancel()
                 await asyncio.gather(self._task, return_exceptions=True)
-        unresolved = list(self._pending.values())
+        unresolved = [identity.event_id for identity in self._pending.values()]
+        for identity in self._pending.values():
+            self._observe(
+                identity, "shutdown_unacknowledged", reason="bounded drain elapsed"
+            )
         if unresolved:
             logger.error(
                 "Unacknowledged experience deliveries at shutdown: %s", unresolved
@@ -291,7 +327,10 @@ class ExperienceProducer:
             raise ValueError("max_extractions must be positive")
         self.cache = cache
         self._builder = builder
-        self.delivery = DeliveryQueue(cache.send, max_pending_bytes=max_pending_bytes)
+        self.inspection = CognitiveInspection()
+        self.delivery = DeliveryQueue(
+            cache.send, max_pending_bytes=max_pending_bytes, inspection=self.inspection
+        )
         self._extractions: dict[asyncio.Task[None], str] = {}
         self._max_extractions = max_extractions
 
@@ -299,6 +338,8 @@ class ExperienceProducer:
         self.delivery.start()
 
     def emit(self, envelope: DeliveryEnvelope) -> bool:
+        if envelope.experience_kind in ("output", "processing_result"):
+            self.inspection.capture_processing_outcome(envelope)
         return self.delivery.submit(envelope)
 
     def require(self, envelope: DeliveryEnvelope) -> None:

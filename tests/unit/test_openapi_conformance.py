@@ -48,6 +48,8 @@ CANONICAL_CONTRACT_PATHS: Set[str] = {
     "/simple_nlp",
     "/embed_text",
     "/llm",
+    "/diagnostics/cognition/timeline",
+    "/diagnostics/cognition/events/{record_id}",
 }
 
 # Routes that are part of the served app but are intentionally NOT part of the

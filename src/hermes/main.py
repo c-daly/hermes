@@ -29,6 +29,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
+from logos_events.language import CommunicativeIntent
 from logos_observability.cognition import InspectionPage, InspectionRecord
 
 try:
@@ -1170,6 +1171,44 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                 None,
             )
             user_text: str | None = None
+            if user_index is not None:
+                user_text = (
+                    request.prompt
+                    if prompt_only
+                    else normalized_messages[user_index].content
+                )
+            provider_metadata = request.metadata
+            if "language_intent" in ctx_metadata:
+                if (
+                    user_text is None
+                    or not user_text.strip()
+                    or user_index != len(normalized_messages) - 1
+                ):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="language_intent requires a current user message",
+                    )
+                if len(turn.conversation_id) > 512 or len(turn.request_id) > 512:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="language_intent identifiers exceed 512 characters",
+                    )
+                try:
+                    intent = CommunicativeIntent.model_validate_json(
+                        json.dumps(ctx_metadata["language_intent"], allow_nan=False)
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise HTTPException(
+                        status_code=400, detail="Invalid language_intent"
+                    ) from exc
+                # The observation retains the submitted request. Only the user
+                # proposal carries the validated cognitive query.
+                ctx_metadata["language_intent"] = intent.model_dump(mode="json")
+                provider_metadata = {
+                    key: value
+                    for key, value in (request.metadata or {}).items()
+                    if key != "language_intent"
+                }
             source_ids: list[str] = []
             snapshot = ContextSnapshot(status="not_requested")
             decisions_enabled = (
@@ -1187,11 +1226,6 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                 if decisions_enabled:
                     decision_snapshot = DecisionSnapshot(status="unavailable")
             if user_index is not None:
-                user_text = (
-                    request.prompt
-                    if prompt_only
-                    else normalized_messages[user_index].content
-                )
                 user_text = user_text if user_text is not None else ""
                 if producer is not None:
                     observation = turn.envelope(
@@ -1388,7 +1422,7 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                         model=request.model,
                         temperature=request.temperature,
                         max_tokens=request.max_tokens,
-                        metadata=request.metadata,
+                        metadata=provider_metadata,
                         on_prepared=(
                             record_provider_context if producer is not None else None
                         ),

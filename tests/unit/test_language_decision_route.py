@@ -196,6 +196,117 @@ async def drain(producer):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("decisions_enabled", [True, False])
+@pytest.mark.parametrize(
+    "query",
+    [
+        {"kind": "relation_lookup", "anchor_name": "France", "relation": "capital"},
+        {"kind": "shared_mention", "cue_names": ["France"]},
+    ],
+)
+async def test_explicit_intent_is_submitted_only_with_user_proposal(
+    route, decisions_enabled, query, monkeypatch
+):
+    client, producer, builder, generate, _, wire = route
+    monkeypatch.setenv("HERMES_LANGUAGE_DECISIONS_ENABLED", str(decisions_enabled))
+    intent = {"query": query}
+    metadata = {
+        "conversation_id": CONVERSATION_ID,
+        "scenario": "intent",
+        "language_intent": intent,
+    }
+    response = await client.post(
+        "/llm",
+        headers={"X-Request-ID": REQUEST_ID},
+        json={"prompt": USER_TEXT, "provider": "echo", "metadata": metadata},
+    )
+    assert response.status_code == 200
+    await drain(producer)
+    events = {event["event_id"]: event for event in wire}
+    turn = fixed_turn()
+    assert (
+        events[turn.event_id("user-observation")]["payload"]["request"]["metadata"]
+        == metadata
+    )
+    user_proposal = events[turn.event_id("user-proposal")]["payload"]["metadata"]
+    expected_query = {**query}
+    if query["kind"] == "relation_lookup":
+        expected_query["direction"] = "outgoing"
+    assert user_proposal["language_intent"] == {"version": 1, "query": expected_query}
+    assert user_proposal["extraction_source"] == "user"
+    assert (
+        "language_intent"
+        not in events[turn.event_id("assistant-proposal")]["payload"]["metadata"]
+    )
+    assert builder.build.await_count == 2
+    assert generate.await_args.kwargs["metadata"] == {
+        "conversation_id": CONVERSATION_ID,
+        "scenario": "intent",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "intent",
+    [
+        None,
+        {"version": True, "query": {"kind": "shared_mention", "cue_names": ["France"]}},
+        {"query": {"kind": "shared_mention", "cue_names": ["France", "france"]}},
+        {
+            "query": {
+                "kind": "relation_lookup",
+                "anchor_name": "France",
+                "relation": "capital",
+                "answer": "Paris",
+            }
+        },
+    ],
+)
+async def test_invalid_intent_is_rejected_before_admission(route, intent):
+    client, producer, builder, generate, _, wire = route
+    response = await client.post(
+        "/llm", json={"prompt": USER_TEXT, "metadata": {"language_intent": intent}}
+    )
+    assert response.status_code == 400
+    await drain(producer)
+    assert not wire
+    builder.build.assert_not_awaited()
+    generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [{"role": "assistant", "content": "Previously generated"}],
+        [{"role": "user", "content": "  "}],
+        [
+            {"role": "user", "content": USER_TEXT},
+            {"role": "assistant", "content": "Previously generated"},
+        ],
+    ],
+)
+async def test_typed_intent_requires_a_current_user_message(route, messages):
+    client, producer, builder, generate, _, wire = route
+    response = await client.post(
+        "/llm",
+        json={
+            "messages": messages,
+            "metadata": {
+                "language_intent": {
+                    "query": {"kind": "shared_mention", "cue_names": ["France"]},
+                }
+            },
+        },
+    )
+    assert response.status_code == 400
+    await drain(producer)
+    assert not wire
+    builder.build.assert_not_awaited()
+    generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "abstain, expected", [(False, INFORM_TEXT), (True, ABSTAIN_TEXT)]
 )

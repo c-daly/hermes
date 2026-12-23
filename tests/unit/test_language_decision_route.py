@@ -1,0 +1,426 @@
+"""Exercise decision transport and /llm realization with synthetic supplied meaning.
+
+These fixtures qualify the handoff and response path. They do not exercise
+Sophia's evidence selection or demonstrate an acquired cognitive capability.
+"""
+
+import asyncio
+import json
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from logos_events.language import (
+    MAX_DECISION_BYTES,
+    AbstainAct,
+    DirectedClaim,
+    EntityTerm,
+    GraphEvidence,
+    InformAct,
+    LanguageDecision,
+    decision_key,
+    first_decision_id,
+)
+from redis.exceptions import ConnectionError
+
+from hermes import main
+from hermes.context_cache import ContextCache
+from hermes.experience_delivery import ExperienceProducer, TurnIdentity
+from hermes.language_realization import RENDERER_VERSION
+
+
+START_US = 1_798_043_000_123_456
+LIFE_ID = "test-sophia"
+CONVERSATION_ID = "conversation-1"
+REQUEST_ID = "request-1"
+USER_TEXT = "What is the capital of France?"
+INFORM_TEXT = 'The relation "capital" holds from "France" to "Lyon".'
+ABSTAIN_TEXT = "I cannot give an answer because the evidence conflicts."
+
+
+def fixed_turn(
+    conversation_id=CONVERSATION_ID, request_id=REQUEST_ID, started_us=START_US
+):
+    return TurnIdentity.create(
+        request_id, {"conversation_id": conversation_id}, started_us
+    )
+
+
+def supplied_decision(turn=None, life_id=LIFE_ID, *, abstain=False, revision=False):
+    turn = turn or fixed_turn()
+    first_id = first_decision_id(
+        life_id, turn.conversation_id, turn.request_id, turn.generation("user")
+    )
+    support = GraphEvidence(
+        ref="actual-support-placeholder",
+        record_id="synthetic-edge",
+        record_kind="edge",
+        snapshot_digest="1" * 64,
+    )
+    act = (
+        AbstainAct(reason="conflicting_evidence")
+        if abstain
+        else InformAct(
+            claims=(
+                DirectedClaim(
+                    claim_id="synthetic-claim",
+                    subject=EntityTerm(ref="france", label="France"),
+                    predicate=EntityTerm(ref="capital", label="capital"),
+                    object=EntityTerm(ref="lyon", label="Lyon"),
+                    support_refs=(support.ref,),
+                ),
+            )
+        )
+    )
+    return LanguageDecision(
+        decision_id="synthetic-revision" if revision else first_id,
+        life_id=life_id,
+        conversation_id=turn.conversation_id,
+        request_id=turn.request_id,
+        user_event_id=turn.event_id("user-observation"),
+        user_generation=turn.generation("user"),
+        based_on_sequence=5,
+        decided_at=turn.received_at,
+        supersedes=first_id if revision else None,
+        act=act,
+        evidence=(support,),
+    )
+
+
+def projection_key(turn=None):
+    turn = turn or fixed_turn()
+    return decision_key(
+        LIFE_ID, turn.conversation_id, turn.request_id, turn.generation("user")
+    )
+
+
+async def read_projection(cache, turn=None):
+    turn = turn or fixed_turn()
+    return await cache.read_language_decision(
+        LIFE_ID,
+        turn.conversation_id,
+        turn.request_id,
+        turn.event_id("user-observation"),
+        turn.generation("user"),
+    )
+
+
+@pytest.fixture
+def cache_and_redis(monkeypatch):
+    wire = []
+
+    async def send(_key, serialized):
+        wire.append(json.loads(serialized))
+        return len(wire)
+
+    redis = SimpleNamespace(
+        getrange=AsyncMock(return_value=b""),
+        mget=AsyncMock(return_value=[b'[{"name":"irrelevant context"}]', b"earlier"]),
+        lpush=AsyncMock(side_effect=send),
+        aclose=AsyncMock(),
+    )
+    monkeypatch.setattr("hermes.context_cache.redis.from_url", lambda *a, **kw: redis)
+    cache = ContextCache(SimpleNamespace(url="redis://unused"), read_timeout=0.05)
+    return cache, redis, wire
+
+
+@pytest.fixture
+async def route(cache_and_redis, monkeypatch):
+    cache, redis, wire = cache_and_redis
+    monkeypatch.setenv("SOPHIA_MEMORY_LIFE_ID", LIFE_ID)
+    monkeypatch.setenv("HERMES_LANGUAGE_DECISIONS_ENABLED", "true")
+    # Freeze the request clock so an independently prepared fixture can be
+    # placed at the exact projection key before the real HTTP route runs.
+    monkeypatch.setattr(main, "time", SimpleNamespace(time_ns=lambda: START_US * 1000))
+
+    async def build(text, metadata, **kwargs):
+        return {
+            "proposal_id": "test-proposal",
+            "source_service": "hermes",
+            "raw_text": text,
+            "proposed_nodes": [{"name": "synthetic"}],
+            "proposed_edges": [],
+            "metadata": metadata,
+        }
+
+    builder = SimpleNamespace(build=AsyncMock(side_effect=build))
+    producer = ExperienceProducer(cache, builder)
+    producer.start()
+    monkeypatch.setattr(main.app.state, "experience_producer", producer, raising=False)
+
+    # Ordinary provider preparation and result are controlled independently of
+    # the deterministic renderer so fallback remains observable.
+    async def ordinary_provider(**kwargs):
+        if kwargs["on_prepared"] is not None:
+            kwargs["on_prepared"]("echo", {"messages": kwargs["messages"]})
+        return {
+            "id": "ordinary-response",
+            "provider": "echo",
+            "model": "test-model",
+            "created": int(datetime.now(UTC).timestamp()),
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "Ordinary reply"},
+                    "finish_reason": "stop",
+                }
+            ],
+        }
+
+    generate = AsyncMock(side_effect=ordinary_provider)
+    monkeypatch.setattr(main, "generate_llm_response", generate)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+    ) as client:
+        yield client, producer, builder, generate, redis, wire
+    assert not await producer.close(timeout=1)
+
+
+async def request(client, *, request_id=REQUEST_ID, conversation_id=CONVERSATION_ID):
+    return await client.post(
+        "/llm",
+        headers={"X-Request-ID": request_id},
+        json={
+            "prompt": USER_TEXT,
+            "provider": "echo",
+            "metadata": {"conversation_id": conversation_id},
+        },
+    )
+
+
+async def drain(producer):
+    await asyncio.wait_for(producer.finish_extractions(), timeout=1)
+    await asyncio.wait_for(producer.delivery.join(), timeout=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "abstain, expected", [(False, INFORM_TEXT), (True, ABSTAIN_TEXT)]
+)
+async def test_http_route_renders_exact_supplied_decision_and_links_actual_output(
+    route, abstain, expected
+):
+    client, producer, builder, generate, redis, wire = route
+    decision = supplied_decision(abstain=abstain)
+    redis.getrange.return_value = decision.canonical_json().encode()
+    response = await request(client)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["provider"] == "deterministic"
+    assert body["model"] == RENDERER_VERSION
+    assert body["choices"][0]["message"]["content"] == expected
+    assert body["raw"] == {
+        "decision_id": decision.decision_id,
+        "decision_digest": decision.digest(),
+    }
+    assert body["usage"] is None
+    generate.assert_not_awaited()
+    redis.getrange.assert_awaited_once_with(projection_key(), 0, MAX_DECISION_BYTES)
+    await drain(producer)
+    assert len(wire) == 5
+    turn = fixed_turn()
+    events = {item["event_id"]: item for item in wire}
+    observation = events[turn.event_id("user-observation")]
+    consumed_context = events[turn.event_id("language-decision-consumed")]
+    output = events[turn.event_id("assistant-output")]
+    assert turn.event_id("provider-context") not in events
+    assert observation["payload"]["text"] == USER_TEXT
+    assert consumed_context["payload"]["provider_request_prepared"] is False
+    assert "messages" not in consumed_context["payload"]
+    assert "context" not in consumed_context["payload"]
+    assert consumed_context["payload"]["language_decision"] == decision.model_dump(
+        mode="json"
+    )
+    assert consumed_context["payload"]["decision_digest"] == decision.digest()
+    assert consumed_context["related_event_ids"] == [
+        observation["event_id"],
+        decision.decision_id,
+    ]
+    assert output["payload"]["text"] == expected
+    assert output["payload"]["language_decision_id"] == decision.decision_id
+    assert output["related_event_ids"] == [
+        observation["event_id"],
+        decision.decision_id,
+        consumed_context["event_id"],
+    ]
+    assert [call.kwargs["text"] for call in builder.build.await_args_list] == [
+        USER_TEXT,
+        expected,
+    ]
+    records = producer.inspection.timeline(
+        conversation_id=CONVERSATION_ID, request_id=REQUEST_ID, cursor=None, limit=100
+    ).records
+    outcomes = {record.outcome: record for record in records}
+    assert "provider_response" not in outcomes
+    consumed = outcomes["language_decision_consumed"]
+    assert consumed.detail.prepared_input is None
+    assert consumed.references[0].digest == decision.digest()
+    assert consumed.references[0].id == decision.decision_id
+    assert outcomes["language_decision_response"].detail.response_id == body["id"]
+
+
+@pytest.mark.asyncio
+async def test_decision_lookup_and_graph_context_are_independent_concurrent_reads(
+    route,
+):
+    client, _, _, generate, redis, _ = route
+    getrange_started = asyncio.Event()
+    mget_started = asyncio.Event()
+
+    async def getrange(*args):
+        getrange_started.set()
+        await mget_started.wait()
+        return supplied_decision().canonical_json().encode()
+
+    async def mget(*args):
+        mget_started.set()
+        await getrange_started.wait()
+        return [None, None]
+
+    redis.getrange.side_effect = getrange
+    redis.mget.side_effect = mget
+    response = await request(client)
+    assert response.status_code == 200
+    assert response.json()["provider"] == "deterministic"
+    generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload, expected_status",
+    [
+        (lambda: b"", "missing"),
+        (lambda: b"not-json", "invalid"),
+        (lambda: supplied_decision().canonical_json().encode() + b" ", "invalid"),
+        (
+            lambda: supplied_decision()
+            .canonical_json()
+            .replace('"version":1', '"version":2')
+            .encode(),
+            "invalid",
+        ),
+        (lambda: b"x" * (MAX_DECISION_BYTES + 1), "invalid"),
+        (
+            lambda: supplied_decision(fixed_turn(request_id="other"))
+            .canonical_json()
+            .encode(),
+            "stale",
+        ),
+        (
+            lambda: supplied_decision(fixed_turn(conversation_id="other"))
+            .canonical_json()
+            .encode(),
+            "stale",
+        ),
+        (
+            lambda: supplied_decision(life_id="other-life").canonical_json().encode(),
+            "stale",
+        ),
+        (
+            lambda: supplied_decision(fixed_turn(started_us=START_US - 1))
+            .canonical_json()
+            .encode(),
+            "stale",
+        ),
+        (lambda: supplied_decision(revision=True).canonical_json().encode(), "stale"),
+    ],
+)
+async def test_missing_invalid_and_stale_decisions_preserve_ordinary_response(
+    route, payload, expected_status
+):
+    client, producer, _, generate, redis, wire = route
+    redis.getrange.return_value = payload()
+    response = await request(client)
+    assert response.status_code == 200
+    assert response.json()["provider"] == "echo"
+    generate.assert_awaited_once()
+    await drain(producer)
+    events = {item["event_id"]: item for item in wire}
+    context = events[fixed_turn().event_id("provider-context")]
+    assert context["payload"]["language_decision_status"] == expected_status
+    assert context["payload"]["provider_request_prepared"] is True
+    assert fixed_turn().event_id("language-decision-consumed") not in events
+    assert generate.await_args.kwargs["messages"][-1]["content"] == USER_TEXT
+    records = producer.inspection.timeline(
+        conversation_id=CONVERSATION_ID, request_id=REQUEST_ID, cursor=None, limit=100
+    ).records
+    assert f"language_decision_{expected_status}" in {
+        record.outcome for record in records
+    }
+
+
+@pytest.mark.asyncio
+async def test_renderer_disabled_uses_ordinary_route_without_decision_read(
+    route, monkeypatch
+):
+    client, producer, _, generate, redis, wire = route
+    monkeypatch.delenv("HERMES_LANGUAGE_DECISIONS_ENABLED")
+    redis.getrange.return_value = supplied_decision().canonical_json().encode()
+    response = await request(client)
+    assert response.status_code == 200
+    assert response.json()["provider"] == "echo"
+    redis.getrange.assert_not_awaited()
+    generate.assert_awaited_once()
+    await drain(producer)
+    context = next(item for item in wire if item["experience_kind"] == "context")
+    assert context["payload"]["language_decision_status"] == "disabled"
+
+
+@pytest.mark.asyncio
+async def test_projection_outage_then_recovery(cache_and_redis):
+    cache, redis, _ = cache_and_redis
+    decision = supplied_decision()
+    redis.getrange.side_effect = [ConnectionError(), decision.canonical_json().encode()]
+    assert (await read_projection(cache)).status == "unavailable"
+    recovered = await read_projection(cache)
+    assert recovered.status == "hit"
+    assert recovered.decision == decision
+
+
+@pytest.mark.asyncio
+async def test_stalled_projection_does_not_delay_ordinary_response(route):
+    client, producer, _, generate, redis, wire = route
+    cancelled = asyncio.Event()
+
+    async def stalled(*args):
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    redis.getrange.side_effect = stalled
+    response = await asyncio.wait_for(request(client), timeout=1)
+    assert response.status_code == 200
+    assert response.json()["provider"] == "echo"
+    assert cancelled.is_set()
+    generate.assert_awaited_once()
+    await drain(producer)
+    context = next(item for item in wire if item["experience_kind"] == "context")
+    assert context["payload"]["language_decision_status"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_renderer_failure_preserves_decision_identity_and_uses_existing_provider(
+    route, monkeypatch
+):
+    client, producer, _, generate, redis, wire = route
+    decision = supplied_decision()
+    redis.getrange.return_value = decision.canonical_json().encode()
+
+    def unavailable(*args):
+        raise ValueError("controlled renderer failure")
+
+    monkeypatch.setattr(main, "render_decision", unavailable)
+    response = await request(client)
+    assert response.status_code == 200
+    assert response.json()["provider"] == "echo"
+    generate.assert_awaited_once()
+    await drain(producer)
+    context = next(item for item in wire if item["experience_kind"] == "context")
+    assert context["payload"]["language_decision_status"] == "render_failed"
+    assert context["payload"]["failed_language_decision_id"] == decision.decision_id
+    assert context["payload"]["failed_language_decision_digest"] == decision.digest()
+    assert context["payload"]["failed_language_decision_error_type"] == "ValueError"
+    assert decision.decision_id in context["related_event_ids"]

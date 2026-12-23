@@ -140,7 +140,7 @@ from starlette.responses import Response as StarletteResponse
 
 from hermes import __version__, milvus_client
 from hermes.canonical import canonicalize
-from hermes.context_cache import ContextCache, ContextSnapshot
+from hermes.context_cache import ContextCache, ContextSnapshot, DecisionSnapshot
 from hermes.experience_delivery import (
     ExperienceDeliveryRejected,
     ExperienceProducer,
@@ -152,6 +152,7 @@ from hermes.llm import (
     generate_completion,
 )
 from hermes.embedding_provider import get_visual_embedding_providers
+from hermes.language_realization import RENDERER_VERSION, render_decision
 from hermes.proposal_builder import ProposalBuilder
 from hermes.services import (
     generate_embedding,
@@ -1171,11 +1172,20 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
             user_text: str | None = None
             source_ids: list[str] = []
             snapshot = ContextSnapshot(status="not_requested")
+            decisions_enabled = (
+                get_env_value("HERMES_LANGUAGE_DECISIONS_ENABLED", default="false")
+                or "false"
+            ).strip().lower() in {"1", "true", "yes", "on"}
+            decision_snapshot = DecisionSnapshot(
+                status="not_requested" if decisions_enabled else "disabled"
+            )
             if producer is None:
                 logger.error(
                     "Experience producer unavailable: request_id=%s", turn.request_id
                 )
                 snapshot = ContextSnapshot(status="unavailable")
+                if decisions_enabled:
+                    decision_snapshot = DecisionSnapshot(status="unavailable")
             if user_index is not None:
                 user_text = (
                     request.prompt
@@ -1193,13 +1203,66 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                     )
                     producer.require(observation)
                     source_ids.append(observation.event_id)
-                    if user_text:
-                        snapshot = await producer.cache.read_context(
-                            turn.conversation_id
+                    if decisions_enabled:
+                        # Start upstream preparation before sampling available
+                        # decisions. The foreground path still never waits for it.
+                        producer.extract(
+                            turn,
+                            "user",
+                            user_text,
+                            ctx_metadata,
+                            observation.event_id,
+                            provider=request.provider or "unknown",
+                            model=request.model or "unknown",
                         )
+                    if user_text:
+                        if decisions_enabled:
+                            life_id = (
+                                get_env_value("SOPHIA_MEMORY_LIFE_ID", default="sophia")
+                                or "sophia"
+                            )
+                            snapshot, decision_snapshot = await asyncio.gather(
+                                producer.cache.read_context(turn.conversation_id),
+                                producer.cache.read_language_decision(
+                                    life_id,
+                                    turn.conversation_id,
+                                    turn.request_id,
+                                    observation.event_id,
+                                    turn.generation("user"),
+                                ),
+                            )
+                        else:
+                            snapshot = await producer.cache.read_context(
+                                turn.conversation_id
+                            )
 
-            context_msg = _build_context_message(snapshot.items)
+            selected_decision = decision_snapshot.decision
+            decision_status: str = decision_snapshot.status
+            rendered_text: str | None = None
+            render_error_type: str | None = None
+            if selected_decision is not None:
+                source_ids.append(selected_decision.decision_id)
+                try:
+                    rendered_text = render_decision(selected_decision)
+                    if not rendered_text.strip():
+                        raise ValueError("empty decision rendering")
+                except Exception as exc:
+                    # Retain the failure and allow the ordinary language path to
+                    # continue while the experimental renderer is qualified.
+                    render_error_type = type(exc).__name__
+                    logger.warning(
+                        "Language decision rendering failed: %s", render_error_type
+                    )
+                    rendered_text = None
+                    decision_status = "render_failed"
+
+            context_msg = (
+                _build_context_message(snapshot.items)
+                if rendered_text is None
+                else None
+            )
             span.set_attribute("delivery.context_status", snapshot.status)
+            span.set_attribute("delivery.language_decision_status", decision_status)
             if snapshot.generation is not None:
                 span.set_attribute("delivery.generation", snapshot.generation)
             if context_msg and user_index is not None:
@@ -1241,6 +1304,17 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                         "context_generation": snapshot.generation,
                         "context_status": snapshot.status,
                         "context_message": context_msg,
+                        "language_decision_status": decision_status,
+                        **(
+                            {
+                                "failed_language_decision_id": selected_decision.decision_id,
+                                "failed_language_decision_digest": selected_decision.digest(),
+                                "failed_language_decision_error_type": render_error_type,
+                            }
+                            if decision_status == "render_failed"
+                            and selected_decision is not None
+                            else {}
+                        ),
                     },
                     occurred_at=now,
                     produced_at=now,
@@ -1251,7 +1325,7 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                 context_recorded = True
                 source_ids.append(context_event.event_id)
 
-            if producer is not None and user_text is not None:
+            if producer is not None and user_text is not None and not decisions_enabled:
                 producer.extract(
                     turn,
                     "user",
@@ -1262,56 +1336,103 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                     model=request.model or "unknown",
                 )
 
-            try:
-                result = await generate_llm_response(
-                    messages=provider_messages,
-                    provider=request.provider,
-                    model=request.model,
-                    temperature=request.temperature,
-                    max_tokens=request.max_tokens,
-                    metadata=request.metadata,
-                    on_prepared=(
-                        record_provider_context if producer is not None else None
-                    ),
+            if rendered_text is not None:
+                assert selected_decision is not None and producer is not None
+                now = datetime.now(timezone.utc)
+                decision_context = turn.envelope(
+                    "language-decision-consumed",
+                    "context",
+                    "system",
+                    {
+                        "language_decision_status": "consumed",
+                        "language_decision": selected_decision.model_dump(mode="json"),
+                        "decision_digest": selected_decision.digest(),
+                        "renderer": RENDERER_VERSION,
+                        "provider_request_prepared": False,
+                        "requested_settings": requested_settings,
+                        "graph_context_read_status": snapshot.status,
+                    },
+                    occurred_at=now,
+                    produced_at=now,
+                    related_event_ids=source_ids,
                 )
-                if producer is not None and not context_recorded:
-                    logger.error(
-                        "Provider did not report preparation: event_id=%s",
-                        turn.event_id("provider-context"),
-                    )
-                    raise ExperienceDeliveryRejected(turn.event_id("provider-context"))
+                producer.inspection.capture_language_decision(decision_context)
+                producer.require(decision_context)
+                source_ids.append(decision_context.event_id)
+                result: dict[str, Any] = {
+                    "id": f"decision-{selected_decision.decision_id}",
+                    "provider": "deterministic",
+                    "model": RENDERER_VERSION,
+                    "created": int(now.timestamp()),
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": rendered_text},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "raw": {
+                        "decision_id": selected_decision.decision_id,
+                        "decision_digest": selected_decision.digest(),
+                    },
+                }
                 response = LLMResponse(**result)
-            except ExperienceDeliveryRejected:
-                raise
-            except (Exception, asyncio.CancelledError) as exc:
-                if producer is not None:
-                    if not context_recorded:
-                        try:
-                            record_provider_context(None, None)
-                        except ExperienceDeliveryRejected:
-                            if not isinstance(exc, asyncio.CancelledError):
-                                raise
-                    now = datetime.now(timezone.utc)
-                    producer.emit(
-                        turn.envelope(
-                            "provider-result",
-                            "processing_result",
-                            "assistant",
-                            {
-                                "status": (
-                                    "cancelled"
-                                    if isinstance(exc, asyncio.CancelledError)
-                                    else "failed"
-                                ),
-                                "stage": "provider",
-                                "error_type": type(exc).__name__,
-                            },
-                            occurred_at=now,
-                            produced_at=now,
-                            related_event_ids=source_ids,
-                        )
+                span.set_attribute("llm.provider", response.provider)
+                span.set_attribute("llm.model", response.model)
+                span.set_attribute("delivery.language_decision_status", "consumed")
+            else:
+                try:
+                    result = await generate_llm_response(
+                        messages=provider_messages,
+                        provider=request.provider,
+                        model=request.model,
+                        temperature=request.temperature,
+                        max_tokens=request.max_tokens,
+                        metadata=request.metadata,
+                        on_prepared=(
+                            record_provider_context if producer is not None else None
+                        ),
                     )
-                raise
+                    if producer is not None and not context_recorded:
+                        logger.error(
+                            "Provider did not report preparation: event_id=%s",
+                            turn.event_id("provider-context"),
+                        )
+                        raise ExperienceDeliveryRejected(
+                            turn.event_id("provider-context")
+                        )
+                    response = LLMResponse(**result)
+                except ExperienceDeliveryRejected:
+                    raise
+                except (Exception, asyncio.CancelledError) as exc:
+                    if producer is not None:
+                        if not context_recorded:
+                            try:
+                                record_provider_context(None, None)
+                            except ExperienceDeliveryRejected:
+                                if not isinstance(exc, asyncio.CancelledError):
+                                    raise
+                        now = datetime.now(timezone.utc)
+                        producer.emit(
+                            turn.envelope(
+                                "provider-result",
+                                "processing_result",
+                                "assistant",
+                                {
+                                    "status": (
+                                        "cancelled"
+                                        if isinstance(exc, asyncio.CancelledError)
+                                        else "failed"
+                                    ),
+                                    "stage": "provider",
+                                    "error_type": type(exc).__name__,
+                                },
+                                occurred_at=now,
+                                produced_at=now,
+                                related_event_ids=source_ids,
+                            )
+                        )
+                    raise
 
             if producer is not None:
                 reply_text = next(
@@ -1336,6 +1457,15 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                         "provider": response.provider,
                         "model": response.model,
                         "result": result,
+                        **(
+                            {
+                                "language_decision_id": selected_decision.decision_id,
+                                "language_decision_digest": selected_decision.digest(),
+                            }
+                            if rendered_text is not None
+                            and selected_decision is not None
+                            else {}
+                        ),
                     },
                     occurred_at=now,
                     produced_at=produced_at,

@@ -13,12 +13,24 @@ from datetime import UTC, datetime
 from typing import Any, Awaitable, Callable, Literal
 
 from logos_config import get_env_value
+from opentelemetry import metrics, trace
+from opentelemetry.trace import SpanContext, StatusCode
 
 from hermes.cognitive_inspection import CognitiveInspection, DeliveryIdentity
 from hermes.context_cache import ContextCache
 from hermes.proposal_builder import ProposalBuilder
 
 logger = logging.getLogger(__name__)
+tracer = trace.get_tracer(__name__)
+meter = metrics.get_meter(__name__)
+_enqueue_delay = meter.create_histogram(
+    "hermes.delivery.queue_delay",
+    unit="ms",
+    description="Time in the local delivery queue",
+)
+_enqueue_attempts = meter.create_counter(
+    "hermes.delivery.enqueue_attempts", unit="{attempt}"
+)
 
 ExperienceKind = Literal[
     "observation", "context", "output", "proposal", "processing_result"
@@ -139,6 +151,8 @@ class PendingDelivery:
     identity: DeliveryIdentity
     serialized: str
     size_bytes: int
+    queued_at: float
+    parent: SpanContext
 
 
 class DeliveryQueue:
@@ -214,7 +228,15 @@ class DeliveryQueue:
             return False
         self._pending[envelope.id] = identity
         self._pending_bytes += size_bytes
-        self._queue.put_nowait(PendingDelivery(identity, serialized, size_bytes))
+        self._queue.put_nowait(
+            PendingDelivery(
+                identity,
+                serialized,
+                size_bytes,
+                time.monotonic(),
+                trace.get_current_span().get_span_context(),
+            )
+        )
         self._observe(identity, "queued")
         return True
 
@@ -239,11 +261,39 @@ class DeliveryQueue:
             while True:
                 attempt += 1
                 try:
-                    acknowledgement = await asyncio.wait_for(
-                        self._send(delivery.serialized), timeout=self._send_timeout
-                    )
-                    if acknowledgement < 1:
-                        raise RuntimeError("LPUSH did not acknowledge delivery")
+                    with tracer.start_as_current_span(
+                        "hermes.delivery.enqueue",
+                        context=trace.set_span_in_context(
+                            trace.NonRecordingSpan(delivery.parent)
+                        ),
+                        record_exception=False,
+                        set_status_on_exception=False,
+                    ) as span:
+                        span.set_attribute("logos.event_id", delivery.identity.event_id)
+                        span.set_attribute(
+                            "logos.request_id", delivery.identity.request_id[:128]
+                        )
+                        span.set_attribute(
+                            "logos.conversation_id",
+                            delivery.identity.conversation_id[:128],
+                        )
+                        span.set_attribute("delivery.attempt", attempt)
+                        queue_delay = (time.monotonic() - delivery.queued_at) * 1000
+                        span.set_attribute("delivery.queue_delay_ms", queue_delay)
+                        _enqueue_delay.record(queue_delay)
+                        try:
+                            acknowledgement = await asyncio.wait_for(
+                                self._send(delivery.serialized),
+                                timeout=self._send_timeout,
+                            )
+                            if acknowledgement < 1:
+                                raise RuntimeError("LPUSH did not acknowledge delivery")
+                        except BaseException as error:
+                            span.set_status(StatusCode.ERROR, type(error).__name__)
+                            _enqueue_attempts.add(1, {"outcome": "failed"})
+                            raise
+                        else:
+                            _enqueue_attempts.add(1, {"outcome": "acknowledged"})
                 except Exception as exc:
                     logger.warning(
                         "Experience delivery retry: event_id=%s error_type=%s",

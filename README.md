@@ -132,6 +132,20 @@ Models download on first use. Without ML extras, endpoints return informative er
 | `MILVUS_PORT` | 19530 | Milvus gRPC port |
 | `OPENAI_API_KEY` | - | For LLM gateway |
 
+### Observability
+
+The API uses Foundry traces and metrics with the shared
+[logos-otel](https://github.com/c-daly/logos-otel) collector. Host launches use
+`http://localhost:4317` by default. For Docker, configure
+`OTEL_EXPORTER_OTLP_ENDPOINT` with a reachable collector gRPC address and
+`OTEL_SDK_DISABLED=false`. An empty endpoint disables network export.
+`OTEL_SDK_DISABLED=true` disables SDK initialization. The shared collector has
+an independent lifecycle.
+
+Delivery spans carry request, conversation and event identifiers, queue delay
+and retry attempts. The LLM span records context availability and the generation
+observed by that turn.
+
 ## Documentation
 
 - [LOGOS Getting Started](https://github.com/c-daly/logos/blob/main/docs/guides/GETTING_STARTED.md)

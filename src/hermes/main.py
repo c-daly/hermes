@@ -76,9 +76,15 @@ except ImportError:
 
 
 try:
-    from logos_observability import get_tracer, setup_telemetry  # noqa: E402
-    from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor  # noqa: E402
+    from logos_observability import (  # noqa: E402
+        flush_telemetry,
+        get_tracer,
+        setup_service_telemetry,
+    )
     from opentelemetry.trace import StatusCode  # noqa: E402
+    from opentelemetry.trace.propagation.tracecontext import (
+        TraceContextTextMapPropagator,
+    )
 
     _OTEL_AVAILABLE = True
 except ImportError:
@@ -112,10 +118,15 @@ except ImportError:
         """Return no-op tracer when OTel is not installed."""
         return _NoopTracer()
 
-    setup_telemetry = None  # type: ignore[assignment]
-    FastAPIInstrumentor = None  # type: ignore[assignment,misc]
+    setup_service_telemetry = None  # type: ignore[assignment]
+    flush_telemetry = None  # type: ignore[assignment]
     StatusCode = SimpleNamespace(ERROR=None, OK=None)  # type: ignore[assignment,misc]
     _OTEL_AVAILABLE = False
+
+try:
+    from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+except ImportError:
+    FastAPIInstrumentor = None  # type: ignore[assignment,misc]
 
 try:
     from logos_test_utils import setup_logging  # type: ignore[import-not-found]
@@ -379,25 +390,21 @@ _relation_registry_redis_client = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):  # type: ignore
     """Lifespan event handler for application startup and shutdown."""
-    # Startup
-    # Initialize OpenTelemetry
-    if _OTEL_AVAILABLE:
-        otlp_endpoint = get_env_value("OTEL_EXPORTER_OTLP_ENDPOINT")
-        setup_telemetry(
-            service_name=get_env_value("OTEL_SERVICE_NAME", default="hermes")
-            or "hermes",
-            export_to_console=(
-                get_env_value("OTEL_CONSOLE_EXPORT", default="false") or "false"
-            ).lower()
-            == "true",
-            otlp_endpoint=otlp_endpoint,
-        )
-        logger.info(
-            "OpenTelemetry initialized",
-            extra={"otlp_endpoint": otlp_endpoint or "none"},
-        )
-    else:
-        logger.info("OpenTelemetry not available, skipping initialization")
+    try:
+        if _OTEL_AVAILABLE:
+            setup_service_telemetry("hermes")
+            if FastAPIInstrumentor is None:
+                logger.warning("FastAPI telemetry instrumentation unavailable")
+        async with _service_lifespan(app):
+            yield
+    finally:
+        if _OTEL_AVAILABLE:
+            await asyncio.to_thread(flush_telemetry)
+
+
+@asynccontextmanager
+async def _service_lifespan(app: FastAPI):  # type: ignore
+    """Own the Redis and Milvus components for one application lifespan."""
     logger.info("Starting Hermes API...")
     # Initialize Milvus connection and collection
     milvus_client.initialize_milvus()
@@ -541,7 +548,7 @@ app = FastAPI(
     description="Stateless language & embedding tools for Project LOGOS",
     lifespan=lifespan,
 )
-if _OTEL_AVAILABLE:
+if _OTEL_AVAILABLE and FastAPIInstrumentor is not None:
     FastAPIInstrumentor.instrument_app(app)
 
 raw_origins = get_env_value("HERMES_CORS_ORIGINS", default="*") or "*"
@@ -1147,6 +1154,8 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                 ctx_metadata,
                 getattr(http_request.state, "started_us", None),
             )
+            span.set_attribute("logos.request_id", turn.request_id[:128])
+            span.set_attribute("logos.conversation_id", turn.conversation_id[:128])
             ctx_metadata["conversation_id"] = turn.conversation_id
             producer: ExperienceProducer | None = getattr(
                 http_request.app.state, "experience_producer", None
@@ -1190,6 +1199,9 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                         )
 
             context_msg = _build_context_message(snapshot.items)
+            span.set_attribute("delivery.context_status", snapshot.status)
+            if snapshot.generation is not None:
+                span.set_attribute("delivery.generation", snapshot.generation)
             if context_msg and user_index is not None:
                 span.set_attribute("llm.sophia_context_items", len(snapshot.items))
                 normalized_messages.insert(
@@ -1491,12 +1503,15 @@ async def ingest_media(
             if question:
                 data["question"] = question
 
+            headers = {"Authorization": f"Bearer {sophia_token}"}
+            if _OTEL_AVAILABLE:
+                TraceContextTextMapPropagator().inject(headers)
             async with httpx.AsyncClient(timeout=60.0) as client:
                 response = await client.post(
                     f"{sophia_url}/ingest/media",
                     files=files,
                     data=data,
-                    headers={"Authorization": f"Bearer {sophia_token}"},
+                    headers=headers,
                 )
                 response.raise_for_status()
                 sophia_result = response.json()

@@ -1,6 +1,6 @@
 # Production-ready Dockerfile for Hermes API server
 # Optimized for FastAPI/uvicorn with stateless design
-FROM ghcr.io/c-daly/logos-foundry:0.7.6@sha256:53fada96828f1846880867f42e5030e85154e39050e170478e4360fc364d08a4
+FROM ghcr.io/c-daly/logos-foundry:0.7.7@sha256:168f1f6ee695452fdaafecf7f9b946e5afa7679c1265766ca09f962650e9a1ac
 
 # Add metadata labels following OCI standards
 LABEL org.opencontainers.image.title="Hermes API" \

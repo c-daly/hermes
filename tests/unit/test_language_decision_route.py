@@ -20,6 +20,8 @@ from logos_events.language import (
     GraphEvidence,
     InformAct,
     LanguageDecision,
+    LanguageRealization,
+    LanguageRealizationRequest,
     decision_key,
     first_decision_id,
 )
@@ -94,6 +96,132 @@ def projection_key(turn=None):
     return decision_key(
         LIFE_ID, turn.conversation_id, turn.request_id, turn.generation("user")
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abstain", [False, True])
+async def test_stateless_realization_is_authenticated_exact_and_repeatable(
+    monkeypatch, abstain
+):
+    class UnusedProducer:
+        def __getattr__(self, name):
+            pytest.fail(f"Stateless renderer used experience transport: {name}")
+
+    monkeypatch.setattr(
+        main.app.state, "experience_producer", UnusedProducer(), raising=False
+    )
+    monkeypatch.setattr(
+        main,
+        "generate_completion",
+        AsyncMock(side_effect=AssertionError("provider called")),
+    )
+    monkeypatch.setattr(
+        main,
+        "generate_llm_response",
+        AsyncMock(side_effect=AssertionError("provider called")),
+    )
+    monkeypatch.setenv("HERMES_API_KEY", "realization-test-key")
+    decision = supplied_decision(abstain=abstain)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+    ) as client:
+        for http_request_id in ("http-invocation-1", "http-invocation-2"):
+            response = await client.post(
+                "/language/realize",
+                json=LanguageRealizationRequest(
+                    decision_json=decision.canonical_json()
+                ).model_dump(mode="json"),
+                headers={
+                    "Authorization": "Bearer realization-test-key",
+                    "Content-Type": "application/json",
+                    "X-Request-ID": http_request_id,
+                },
+            )
+            assert response.status_code == 200, response.text
+            assert LanguageRealization.model_validate_json(response.content) == (
+                LanguageRealization(
+                    decision_id=decision.decision_id,
+                    decision_digest=decision.digest(),
+                    renderer_version=RENDERER_VERSION,
+                    text=ABSTAIN_TEXT if abstain else INFORM_TEXT,
+                )
+            )
+
+
+@pytest.mark.asyncio
+async def test_stateless_realization_fails_closed_without_valid_token(monkeypatch):
+    monkeypatch.delenv("HERMES_API_KEY", raising=False)
+    monkeypatch.setenv("HERMES_API_TOKEN", "realization-test-fallback")
+    payload = {"decision_json": supplied_decision().canonical_json()}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+    ) as client:
+        missing = await client.post("/language/realize", json=payload)
+        assert missing.status_code == 401
+        assert missing.headers["www-authenticate"] == "Bearer"
+        invalid = await client.post(
+            "/language/realize", json=payload, headers={"Authorization": "Bearer wrong"}
+        )
+        assert invalid.status_code == 403
+        headers = {"Authorization": "Bearer realization-test-fallback"}
+        accepted = await client.post("/language/realize", json=payload, headers=headers)
+        assert accepted.status_code == 200
+        monkeypatch.delenv("HERMES_API_TOKEN")
+        unconfigured = await client.post(
+            "/language/realize", json=payload, headers=headers
+        )
+        assert unconfigured.status_code == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("version", True),
+        ("decision_id", "foreign-decision"),
+        ("based_on_sequence", "5"),
+        ("decided_at", "2026-12-23T00:00:00"),
+        ("based_on_sequence", float("nan")),
+        ("unrecognized", True),
+    ],
+)
+async def test_stateless_realization_rejects_invalid_decision_wire(
+    monkeypatch, field, value
+):
+    monkeypatch.setenv("HERMES_API_KEY", "realization-test-key")
+    payload = json.loads(supplied_decision().canonical_json())
+    payload[field] = value
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/language/realize",
+            json={
+                "decision_json": json.dumps(
+                    payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                )
+            },
+            headers={
+                "Authorization": "Bearer realization-test-key",
+                "Content-Type": "application/json",
+            },
+        )
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_stateless_realization_rejects_noncanonical_inner_json(monkeypatch):
+    monkeypatch.setenv("HERMES_API_KEY", "realization-test-key")
+    raw = supplied_decision().canonical_json()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/language/realize",
+            json={"decision_json": json.dumps(json.loads(raw), indent=2)},
+            headers={"Authorization": "Bearer realization-test-key"},
+        )
+    assert response.status_code == 422
 
 
 async def read_projection(cache, turn=None):

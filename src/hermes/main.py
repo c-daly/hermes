@@ -29,7 +29,11 @@ from fastapi.responses import FileResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
-from logos_events.language import CommunicativeIntent
+from logos_events.language import (
+    CommunicativeIntent,
+    LanguageRealization,
+    LanguageRealizationRequest,
+)
 from logos_observability.cognition import InspectionPage, InspectionRecord
 
 try:
@@ -571,29 +575,58 @@ app.add_middleware(
 app.add_middleware(RequestIDMiddleware)
 
 
-_inspection_bearer = HTTPBearer(auto_error=False)
+_hermes_bearer = HTTPBearer(auto_error=False)
 
 
-def _authorize_inspection(
-    credentials: HTTPAuthorizationCredentials | None = Depends(_inspection_bearer),
+def _authorize_token(
+    credentials: HTTPAuthorizationCredentials | None, purpose: str
 ) -> None:
-    # Ordinary Hermes endpoints retain their existing access semantics. Raw
-    # prepared provider material is accessible only through these token-gated reads.
     if credentials is None:
         raise HTTPException(
             status_code=401,
-            detail="Cognitive inspection authorization required",
+            detail=f"{purpose} authorization required",
             headers={"WWW-Authenticate": "Bearer"},
         )
     token = get_env_value("HERMES_API_KEY") or get_env_value("HERMES_API_TOKEN")
     if not token:
         raise HTTPException(
-            status_code=503, detail="Cognitive inspection authorization unavailable"
+            status_code=503, detail=f"{purpose} authorization unavailable"
         )
     if not secrets.compare_digest(credentials.credentials.encode(), token.encode()):
         raise HTTPException(
-            status_code=403, detail="Invalid cognitive inspection authorization"
+            status_code=403, detail=f"Invalid {purpose.lower()} authorization"
         )
+
+
+def _authorize_inspection(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_hermes_bearer),
+) -> None:
+    # Ordinary Hermes endpoints retain their existing access semantics. Raw
+    # prepared provider material is accessible only through these token-gated reads.
+    _authorize_token(credentials, "Cognitive inspection")
+
+
+def _authorize_realization(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_hermes_bearer),
+) -> None:
+    _authorize_token(credentials, "Language realization")
+
+
+@app.post(
+    "/language/realize",
+    response_model=LanguageRealization,
+    operation_id="realizeLanguageDecision",
+    dependencies=[Depends(_authorize_realization)],
+)
+async def language_realize(request: LanguageRealizationRequest) -> LanguageRealization:
+    """Render already selected meaning through a stateless deterministic tool."""
+    decision = request.selected_decision()
+    return LanguageRealization(
+        decision_id=decision.decision_id,
+        decision_digest=decision.digest(),
+        renderer_version=RENDERER_VERSION,
+        text=render_decision(decision),
+    )
 
 
 @app.get(

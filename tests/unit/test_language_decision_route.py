@@ -6,6 +6,7 @@ Sophia's evidence selection or demonstrate an acquired cognitive capability.
 
 import asyncio
 import json
+import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -605,6 +606,93 @@ async def test_renderer_disabled_uses_ordinary_route_without_decision_read(
     await drain(producer)
     context = next(item for item in wire if item["experience_kind"] == "context")
     assert context["payload"]["language_decision_status"] == "disabled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("publication", ["current", "earlier", "unavailable"])
+async def test_live_turn_handoff_during_provider_work(route, monkeypatch, publication):
+    """Publish only after the proposal for a real HTTP occurrence has arrived."""
+    client, producer, builder, generate, redis, wire = route
+    monkeypatch.setattr(main, "time", time)
+    provider_started = asyncio.Event()
+    published = asyncio.Event()
+    send = redis.lpush.side_effect
+    ordinary = generate.side_effect
+    decisions = {}
+
+    async def publish_after_admission(key, serialized):
+        receipt = await send(key, serialized)
+        event = wire[-1]
+        if event["experience_kind"] == "proposal" and event["role"] == "user":
+            await asyncio.wait_for(provider_started.wait(), timeout=1)
+            generation = event["generation"]
+            started_us = int(generation.split(":")[0])
+            turn = TurnIdentity.create(
+                event["request_id"],
+                {"conversation_id": event["conversation_id"]},
+                started_us,
+            )
+            assert turn.generation("user") == generation
+            assert turn.event_id("user-observation") in event["related_event_ids"]
+            selected = turn
+            if publication == "earlier":
+                selected = fixed_turn(started_us=started_us - 1)
+            decisions[projection_key(turn)] = (
+                supplied_decision(selected).canonical_json().encode()
+            )
+            published.set()
+        return receipt
+
+    async def lookup(key, start, end):
+        assert (start, end) == (0, MAX_DECISION_BYTES)
+        if publication == "unavailable" and published.is_set():
+            raise ConnectionError("lost final read")
+        return decisions.get(key, b"")
+
+    async def provider(**kwargs):
+        provider_started.set()
+        await asyncio.wait_for(published.wait(), timeout=1)
+        return await ordinary(**kwargs)
+
+    redis.lpush.side_effect = publish_after_admission
+    redis.getrange.side_effect = lookup
+    generate.side_effect = provider
+    response = await asyncio.wait_for(request(client), timeout=2)
+    assert response.status_code == 200
+    await drain(producer)
+    assert redis.getrange.await_count == 2
+    assert redis.getrange.await_args_list[0] == redis.getrange.await_args_list[1]
+    assert redis.getrange.await_args.args[0] in decisions
+    assert generate.await_count == 1
+    outputs = [item for item in wire if item["experience_kind"] == "output"]
+    assert len(outputs) == 1
+    consumed = [
+        item
+        for item in wire
+        if item["payload"].get("language_decision_status") == "consumed"
+    ]
+    if publication == "current":
+        assert response.json()["provider"] == "deterministic"
+        assert outputs[0]["payload"]["text"] == INFORM_TEXT
+        assert len(consumed) == 1
+        assert consumed[0]["payload"]["provider_request_prepared"] is True
+        assert (
+            consumed[0]["payload"]["superseded_provider_response_id"]
+            == "ordinary-response"
+        )
+        assert consumed[0]["event_id"] in outputs[0]["related_event_ids"]
+        assert (
+            outputs[0]["payload"]["language_decision_id"]
+            == response.json()["raw"]["decision_id"]
+        )
+    else:
+        assert response.json()["provider"] == "echo"
+        assert outputs[0]["payload"]["text"] == "Ordinary reply"
+        assert not consumed
+    assert (
+        builder.build.await_args_list[-1].kwargs["text"]
+        == outputs[0]["payload"]["text"]
+    )
 
 
 @pytest.mark.asyncio

@@ -609,7 +609,9 @@ async def test_renderer_disabled_uses_ordinary_route_without_decision_read(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("publication", ["current", "earlier", "unavailable"])
+@pytest.mark.parametrize(
+    "publication", ["current", "earlier", "unavailable", "invalid", "render_failed"]
+)
 async def test_live_turn_handoff_during_provider_work(route, monkeypatch, publication):
     """Publish only after the proposal for a real HTTP occurrence has arrived."""
     client, producer, builder, generate, redis, wire = route
@@ -619,6 +621,13 @@ async def test_live_turn_handoff_during_provider_work(route, monkeypatch, public
     send = redis.lpush.side_effect
     ordinary = generate.side_effect
     decisions = {}
+
+    if publication == "render_failed":
+
+        def broken_renderer(_decision):
+            raise ValueError("controlled late rendering failure")
+
+        monkeypatch.setattr(main, "render_decision", broken_renderer)
 
     async def publish_after_admission(key, serialized):
         receipt = await send(key, serialized)
@@ -647,6 +656,8 @@ async def test_live_turn_handoff_during_provider_work(route, monkeypatch, public
         assert (start, end) == (0, MAX_DECISION_BYTES)
         if publication == "unavailable" and published.is_set():
             raise ConnectionError("lost final read")
+        if publication == "invalid" and published.is_set():
+            return b"not valid JSON"
         return decisions.get(key, b"")
 
     async def provider(**kwargs):
@@ -666,12 +677,23 @@ async def test_live_turn_handoff_during_provider_work(route, monkeypatch, public
     assert generate.await_count == 1
     outputs = [item for item in wire if item["experience_kind"] == "output"]
     assert len(outputs) == 1
+    records = producer.inspection.timeline(
+        conversation_id=CONVERSATION_ID, request_id=REQUEST_ID, cursor=None, limit=100
+    ).records
+    assert any(record.outcome == "language_decision_missing" for record in records)
+    final = [
+        record
+        for record in records
+        if getattr(record.detail, "disposition", None)
+        == "language_decision_final_lookup"
+    ]
     consumed = [
         item
         for item in wire
         if item["payload"].get("language_decision_status") == "consumed"
     ]
     if publication == "current":
+        assert not final
         assert response.json()["provider"] == "deterministic"
         assert outputs[0]["payload"]["text"] == INFORM_TEXT
         assert len(consumed) == 1
@@ -689,6 +711,20 @@ async def test_live_turn_handoff_during_provider_work(route, monkeypatch, public
         assert response.json()["provider"] == "echo"
         assert outputs[0]["payload"]["text"] == "Ordinary reply"
         assert not consumed
+        assert len(final) == 1
+        status = "stale" if publication == "earlier" else publication
+        assert final[0].outcome == f"language_decision_{status}"
+        assert final[0].detail.status == status
+        if publication == "render_failed":
+            supplied = LanguageDecision.model_validate_json(
+                next(iter(decisions.values()))
+            )
+            assert final[0].reason == "ValueError"
+            assert final[0].references[0].id == supplied.decision_id
+            assert final[0].references[0].digest == supplied.digest()
+            assert final[0].references[0].relation == "attempted"
+        else:
+            assert not final[0].references
     assert (
         builder.build.await_args_list[-1].kwargs["text"]
         == outputs[0]["payload"]["text"]

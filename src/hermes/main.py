@@ -1472,6 +1472,7 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                 # Sophia owns any later communication after this point.
                 if decision_status == "missing" and read_decision is not None:
                     completed = await read_decision()
+                    final_status: str = completed.status
                     if completed.decision is not None:
                         rendered_text, render_error_type = _try_render(
                             completed.decision
@@ -1481,9 +1482,18 @@ async def llm_generate(request: LLMRequest, http_request: Request) -> LLMRespons
                             source_ids.append(selected_decision.decision_id)
                             provider_response_id = response.id
                         else:
-                            span.set_attribute(
-                                "delivery.language_decision_status", "render_failed"
-                            )
+                            final_status = "render_failed"
+                    if rendered_text is None:
+                        assert producer is not None
+                        producer.inspection.capture_final_lookup(
+                            observation,
+                            final_status,
+                            completed.decision,
+                            render_error_type,
+                        )
+                        span.set_attribute(
+                            "delivery.language_decision_status", final_status
+                        )
 
             if rendered_text is not None:
                 assert selected_decision is not None and producer is not None

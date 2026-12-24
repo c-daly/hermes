@@ -23,6 +23,8 @@ from opentelemetry.trace import get_current_span
 from pydantic import BaseModel, ConfigDict, Field
 
 if TYPE_CHECKING:
+    from logos_events.language import LanguageDecision
+
     from hermes.experience_delivery import DeliveryEnvelope
 
 DEFAULT_MAX_RECORDS = 2048
@@ -298,6 +300,42 @@ class CognitiveInspection:
                     references=decision_references,
                     reason=envelope.payload.get("failed_language_decision_error_type"),
                 )
+        except Exception:
+            with self._lock:
+                self._discarded += 1
+
+    def capture_final_lookup(
+        self,
+        observation: DeliveryEnvelope,
+        status: str,
+        decision: LanguageDecision | None,
+        render_error: str | None,
+    ) -> None:
+        """Keep the later sample distinct from the earlier provider preparation."""
+        try:
+            identity = DeliveryIdentity.from_envelope(observation)
+            references = (
+                (
+                    EvidenceReference(
+                        kind="language_decision",
+                        id=decision.decision_id,
+                        life_id=decision.life_id,
+                        digest=decision.digest(),
+                        relation="attempted",
+                    ),
+                )
+                if decision is not None
+                else ()
+            )
+            self._record(
+                identity.correlation(),
+                f"language_decision_{status}",
+                ContextDetail(
+                    disposition="language_decision_final_lookup", status=status
+                ),
+                references=references,
+                reason=render_error,
+            )
         except Exception:
             with self._lock:
                 self._discarded += 1

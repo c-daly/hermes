@@ -6,10 +6,13 @@ can process without reading text.
 """
 
 import asyncio
+import json
 import logging
 import time
 import uuid as uuid_mod
 from datetime import UTC, datetime
+
+from logos_events.language import CommunicativeIntent, RelationIntent
 
 from hermes.combined_extractor import OpenAICombinedExtractor
 from hermes.embedding_provider import get_embedding_provider
@@ -93,6 +96,42 @@ def _normalize_edge_names(
     return result
 
 
+def _ground_intent_cues(
+    entities: list[dict], text: str, intent: CommunicativeIntent
+) -> list[dict]:
+    """Select the requested canonical cues only when backed by a text span."""
+    query = intent.query
+    names = (
+        (query.anchor_name,) if isinstance(query, RelationIntent) else query.cue_names
+    )
+    requested = {name.casefold() for name in names}
+    grounded = []
+    for entity in entities:
+        name = entity.get("name")
+        start = entity.get("start")
+        end = entity.get("end")
+        if (
+            not isinstance(name, str)
+            or type(start) is not int
+            or type(end) is not int
+            or not 0 <= start < end <= len(text)
+        ):
+            continue
+        if (
+            start > 0
+            and (text[start - 1].isalnum() or text[start - 1] == "_")
+            or end < len(text)
+            and (text[end].isalnum() or text[end] == "_")
+        ):
+            continue
+        observed = text[start:end]
+        norm_name = clean_entity_name(name.lower(), original_name=name)
+        norm_observed = clean_entity_name(observed.lower(), original_name=observed)
+        if norm_name == norm_observed and norm_name.casefold() in requested:
+            grounded.append(entity)
+    return normalize_entities(grounded, text)
+
+
 class ProposalBuilder:
     """Builds structured proposals from conversation turns."""
 
@@ -131,7 +170,32 @@ class ProposalBuilder:
             # Detect combined extractor for optimised 2-step pipeline
             ner_provider = get_ner_provider()
 
-            if isinstance(ner_provider, OpenAICombinedExtractor):
+            intent_relation_provider: str | None = None
+            if "language_intent" in metadata:
+                intent = CommunicativeIntent.model_validate_json(
+                    json.dumps(metadata["language_intent"], allow_nan=False)
+                )
+                # A query supplies search cues, never candidate assertion edges.
+                # Combined NER providers may calculate relations internally;
+                # they are discarded and are never embedded or sent to Sophia.
+                with tracer.start_as_current_span("proposal_builder.intent_cues"):
+                    extracted = await self._run_ner(text)
+                    entities = await asyncio.to_thread(
+                        _ground_intent_cues, extracted, text, intent
+                    )
+                t_ner = t_rel = time.monotonic()
+                with tracer.start_as_current_span("proposal_builder.intent_embedding"):
+                    all_embeddings = await self._run_batch_embed(
+                        [e["name"] for e in entities] + [text]
+                    )
+                proposed_edges: list[dict] = []
+                t_emb = time.monotonic()
+                intent_relation_provider = (
+                    "combined_discarded"
+                    if isinstance(ner_provider, OpenAICombinedExtractor)
+                    else "not_requested"
+                )
+            elif isinstance(ner_provider, OpenAICombinedExtractor):
                 # -- Combined pipeline: 1 LLM call + parallel embeddings --
                 with tracer.start_as_current_span("proposal_builder.combined_ner_re"):
                     (
@@ -225,6 +289,7 @@ class ProposalBuilder:
                 total_duration_ms=round((t_emb - t0) * 1000, 1),
                 entity_count=len(proposed_nodes),
                 edge_count=len(proposed_edges),
+                intent_relation_provider=intent_relation_provider,
             )
             if failures:
                 pipeline["failures"] = failures
@@ -257,6 +322,7 @@ class ProposalBuilder:
         total_duration_ms: float,
         entity_count: int,
         edge_count: int,
+        intent_relation_provider: str | None = None,
     ) -> dict:
         """Build pipeline metadata dict with provider info and timing."""
         # Safely read provider names
@@ -266,11 +332,14 @@ class ProposalBuilder:
         except Exception:
             ner_provider_name = "unknown"
 
-        try:
-            rel = get_relation_extractor()
-            relation_provider_name = getattr(rel, "name", type(rel).__name__)
-        except Exception:
-            relation_provider_name = "unknown"
+        if intent_relation_provider is not None:
+            relation_provider_name = intent_relation_provider
+        else:
+            try:
+                rel = get_relation_extractor()
+                relation_provider_name = getattr(rel, "name", type(rel).__name__)
+            except Exception:
+                relation_provider_name = "unknown"
 
         try:
             emb = get_embedding_provider()

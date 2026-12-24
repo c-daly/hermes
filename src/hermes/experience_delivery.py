@@ -468,9 +468,12 @@ class ExperienceProducer:
         generation = turn.generation(role)
         related = [source_event_id]
         try:
+            proposal_metadata = {**metadata, "extraction_source": role}
+            if role == "assistant":
+                proposal_metadata.pop("language_intent", None)
             proposal = await self._builder.build(
                 text=text,
-                metadata={**metadata, "extraction_source": role},
+                metadata=proposal_metadata,
                 correlation_id=turn.request_id,
                 llm_provider=provider,
                 model=model,

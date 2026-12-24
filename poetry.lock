@@ -1184,7 +1184,7 @@ files = [
 
 [[package]]
 name = "logos-foundry"
-version = "0.7.6"
+version = "0.7.7"
 description = "LOGOS Foundry - Canonical source of truth for Project LOGOS specifications, ontology, and infrastructure"
 optional = false
 python-versions = "^3.12"
@@ -1209,8 +1209,8 @@ uvicorn = {version = "^0.32.0", extras = ["standard"]}
 [package.source]
 type = "git"
 url = "https://github.com/c-daly/logos.git"
-reference = "v0.7.6"
-resolved_reference = "e08f22b48162f918b97014e3876add3557828222"
+reference = "v0.7.7"
+resolved_reference = "da8e181ed113efe8f1e2bb893eee9608dd278a69"
 
 [[package]]
 name = "marisa-trie"
@@ -5119,4 +5119,4 @@ otel = ["opentelemetry-api", "opentelemetry-exporter-otlp", "opentelemetry-instr
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12"
-content-hash = "a29786bc516450c175c8927e6dea517d70d46306883de9ce699158f22b14a620"
+content-hash = "2a4372ebca6653d112b571278be29c4eeed84f51247a1969031258771b3b33a3"

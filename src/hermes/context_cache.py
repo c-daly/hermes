@@ -7,6 +7,12 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Literal, cast
 
 import redis.asyncio as redis
+from logos_events.language import (
+    MAX_DECISION_BYTES,
+    LanguageDecision,
+    decision_key,
+    first_decision_id,
+)
 from redis.exceptions import RedisError
 
 try:
@@ -29,6 +35,14 @@ class ContextSnapshot:
     items: list[dict[str, Any]] = field(default_factory=list)
     generation: str | None = None
     status: Literal["hit", "miss", "unavailable", "not_requested"] = "miss"
+
+
+@dataclass(frozen=True)
+class DecisionSnapshot:
+    decision: LanguageDecision | None = None
+    status: Literal[
+        "hit", "missing", "unavailable", "invalid", "stale", "not_requested", "disabled"
+    ] = "missing"
 
 
 class ContextCache:
@@ -79,6 +93,54 @@ class ContextCache:
     async def get_context(self, conversation_id: str) -> list[dict[str, Any]]:
         """Return only the context items for callers that do not need provenance."""
         return (await self.read_context(conversation_id)).items
+
+    async def read_language_decision(
+        self,
+        life_id: str,
+        conversation_id: str,
+        request_id: str,
+        user_event_id: str,
+        user_generation: str,
+    ) -> DecisionSnapshot:
+        """Read one exact first-decision projection without waiting for cognition."""
+        try:
+            key = decision_key(life_id, conversation_id, request_id, user_generation)
+        except ValueError:
+            return DecisionSnapshot(status="invalid")
+        try:
+            # GETRANGE's end is inclusive, so the extra byte detects an oversized
+            # projection without downloading its full contents.
+            raw = await asyncio.wait_for(
+                self._redis.getrange(key, 0, MAX_DECISION_BYTES),
+                timeout=self._read_timeout,
+            )
+        except (RedisError, OSError, TimeoutError) as exc:
+            logger.debug("Language decision read failed: %s", type(exc).__name__)
+            return DecisionSnapshot(status="unavailable")
+        if not raw:
+            return DecisionSnapshot()
+        try:
+            if isinstance(raw, str):
+                raw = raw.encode("utf-8")
+            if not isinstance(raw, bytes) or len(raw) > MAX_DECISION_BYTES:
+                return DecisionSnapshot(status="invalid")
+            decision = LanguageDecision.model_validate_json(raw)
+            if decision.canonical_json().encode("utf-8") != raw:
+                return DecisionSnapshot(status="invalid")
+        except (ValueError, TypeError):
+            return DecisionSnapshot(status="invalid")
+        if (
+            decision.life_id != life_id
+            or decision.conversation_id != conversation_id
+            or decision.request_id != request_id
+            or decision.user_event_id != user_event_id
+            or decision.user_generation != user_generation
+            or decision.decision_id
+            != first_decision_id(life_id, conversation_id, request_id, user_generation)
+            or decision.supersedes is not None
+        ):
+            return DecisionSnapshot(status="stale")
+        return DecisionSnapshot(decision, "hit")
 
     async def send(self, serialized_envelope: str) -> int:
         """Push one already serialized envelope; failures propagate to the retry owner."""

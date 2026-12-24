@@ -23,6 +23,8 @@ from opentelemetry.trace import get_current_span
 from pydantic import BaseModel, ConfigDict, Field
 
 if TYPE_CHECKING:
+    from logos_events.language import LanguageDecision
+
     from hermes.experience_delivery import DeliveryEnvelope
 
 DEFAULT_MAX_RECORDS = 2048
@@ -265,6 +267,107 @@ class CognitiveInspection:
                     else None
                 ),
             )
+            decision_status = envelope.payload.get("language_decision_status")
+            if decision_status in {
+                "missing",
+                "invalid",
+                "stale",
+                "unavailable",
+                "render_failed",
+            }:
+                failed_id = envelope.payload.get("failed_language_decision_id")
+                decision_references = (
+                    (
+                        EvidenceReference(
+                            kind="language_decision",
+                            id=failed_id,
+                            digest=envelope.payload.get(
+                                "failed_language_decision_digest"
+                            ),
+                            relation="attempted",
+                        ),
+                    )
+                    if isinstance(failed_id, str) and failed_id
+                    else ()
+                )
+                self._record(
+                    identity.correlation(),
+                    f"language_decision_{decision_status}",
+                    ContextDetail(
+                        disposition="language_decision_lookup",
+                        status=decision_status,
+                    ),
+                    references=decision_references,
+                    reason=envelope.payload.get("failed_language_decision_error_type"),
+                )
+        except Exception:
+            with self._lock:
+                self._discarded += 1
+
+    def capture_final_lookup(
+        self,
+        observation: DeliveryEnvelope,
+        status: str,
+        decision: LanguageDecision | None,
+        render_error: str | None,
+    ) -> None:
+        """Keep the later sample distinct from the earlier provider preparation."""
+        try:
+            identity = DeliveryIdentity.from_envelope(observation)
+            references = (
+                (
+                    EvidenceReference(
+                        kind="language_decision",
+                        id=decision.decision_id,
+                        life_id=decision.life_id,
+                        digest=decision.digest(),
+                        relation="attempted",
+                    ),
+                )
+                if decision is not None
+                else ()
+            )
+            self._record(
+                identity.correlation(),
+                f"language_decision_{status}",
+                ContextDetail(
+                    disposition="language_decision_final_lookup", status=status
+                ),
+                references=references,
+                reason=render_error,
+            )
+        except Exception:
+            with self._lock:
+                self._discarded += 1
+
+    def capture_language_decision(self, envelope: DeliveryEnvelope) -> None:
+        """Record the consumed meaning and renderer identity without provider input."""
+        try:
+            identity = DeliveryIdentity.from_envelope(envelope)
+            decision = envelope.payload["language_decision"]
+            self._record(
+                identity.correlation(),
+                "language_decision_consumed",
+                ContextDetail(
+                    disposition="language_decision_consumed",
+                    generation=decision["user_generation"],
+                    status="consumed",
+                ),
+                references=(
+                    EvidenceReference(
+                        kind="language_decision",
+                        id=decision["decision_id"],
+                        life_id=decision["life_id"],
+                        digest=envelope.payload["decision_digest"],
+                        relation="consumed",
+                    ),
+                    EvidenceReference(
+                        kind="renderer",
+                        id=envelope.payload["renderer"],
+                        relation="rendered_by",
+                    ),
+                ),
+            )
         except Exception:
             with self._lock:
                 self._discarded += 1
@@ -276,17 +379,32 @@ class CognitiveInspection:
             result = envelope.payload.get("result")
             if envelope.experience_kind == "output" and isinstance(result, dict):
                 response_id = result.get("id")
+                decision_id = envelope.payload.get("language_decision_id")
+                rendered = isinstance(decision_id, str) and bool(decision_id)
+                references = (
+                    (
+                        EvidenceReference(
+                            kind="language_decision",
+                            id=str(decision_id),
+                            digest=envelope.payload.get("language_decision_digest"),
+                            relation="rendered",
+                        ),
+                    )
+                    if rendered
+                    else ()
+                )
                 self._record(
                     identity.correlation(),
-                    "provider_response",
+                    "language_decision_response" if rendered else "provider_response",
                     ContextDetail(
-                        disposition="response",
+                        disposition="rendered_response" if rendered else "response",
                         response_id=(
                             response_id
                             if isinstance(response_id, str) and response_id
                             else None
                         ),
                     ),
+                    references=references,
                 )
             elif (
                 envelope.experience_kind == "processing_result"

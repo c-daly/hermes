@@ -24,7 +24,7 @@ Include exact commands and environment setup (copyable):
 # From repo root
 poetry install -E dev -E otel
 # Start test services
-docker compose -f tests/e2e/stack/hermes/docker-compose.test.yml up -d
+docker compose -f containers/docker-compose.test.yml up -d
 # Run tests
 poetry run pytest tests/ -x -q
 ```

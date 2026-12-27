@@ -1,11 +1,12 @@
 """ensure_collection must recreate a collection whose dim no longer matches the
 provider, instead of silently reusing it (logos#535).
 
-Integration test — needs a reachable Milvus (dev stack on localhost:19530).
+Integration test — needs a reachable Milvus test stack.
 """
 
 from __future__ import annotations
 
+import os
 import socket
 from types import SimpleNamespace
 
@@ -15,15 +16,19 @@ import hermes.embedding_provider as embedding_provider
 import hermes.milvus_client as mc
 
 
-def _milvus_up(host: str = "localhost", port: int = 19530) -> bool:
+MILVUS_HOST = os.getenv("MILVUS_HOST", "localhost")
+MILVUS_PORT = os.getenv("MILVUS_PORT", "17530")
+
+
+def _milvus_up() -> bool:
     try:
-        with socket.create_connection((host, port), timeout=2):
+        with socket.create_connection((MILVUS_HOST, int(MILVUS_PORT)), timeout=2):
             return True
     except OSError:
         return False
 
 
-@pytest.mark.skipif(not _milvus_up(), reason="dev Milvus not reachable on :19530")
+@pytest.mark.skipif(not _milvus_up(), reason="Milvus test stack not reachable")
 def test_ensure_collection_recreates_on_dim_mismatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -36,8 +41,8 @@ def test_ensure_collection_recreates_on_dim_mismatch(
     )
 
     name = "test_535_dim_recreate"
-    monkeypatch.setenv("MILVUS_HOST", "localhost")
-    monkeypatch.setenv("MILVUS_PORT", "19530")
+    monkeypatch.setenv("MILVUS_HOST", MILVUS_HOST)
+    monkeypatch.setenv("MILVUS_PORT", MILVUS_PORT)
     monkeypatch.setenv("MILVUS_COLLECTION_NAME", name)
     monkeypatch.delenv("LOGOS_EMBEDDING_DIM", raising=False)
 

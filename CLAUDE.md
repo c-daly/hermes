@@ -44,9 +44,9 @@ poetry run pytest tests/integration/ -x -q    # needs Milvus
 # Integration stack
 ./scripts/run_integration_stack.sh
 # Or manually:
-docker compose -f tests/e2e/stack/hermes/docker-compose.test.yml up -d
-poetry run pytest tests/test_milvus_integration.py -v
-docker compose -f tests/e2e/stack/hermes/docker-compose.test.yml down -v
+docker compose -f containers/docker-compose.test.yml up -d
+MILVUS_PORT=17530 poetry run pytest tests/integration/ -v
+docker compose -f containers/docker-compose.test.yml down -v
 
 # Full CI locally
 ./.github/workflows/run_ci.sh
@@ -86,7 +86,7 @@ tests/
 ├── unit/                 # Fast, no external services
 ├── integration/          # Needs Milvus
 ├── e2e/                  # Full stack tests
-│   └── stack/hermes/     # Docker Compose for test infrastructure
+containers/              # Generated test infrastructure
 ├── conftest.py           # Shared fixtures
 ├── test_naming.py        # Naming endpoint tests
 └── test_type_registry.py # Type registry tests

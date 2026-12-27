@@ -6,11 +6,12 @@ embeddings" — where a stale-dim / wrongly-shaped insert made every
 ``persist_embedding`` silently fail. A unit test with a mocked collection cannot
 catch that; the row count has to be read back from a real Milvus.
 
-Integration test — needs a reachable Milvus (dev stack on localhost:19530).
+Integration test — needs a reachable Milvus test stack.
 """
 
 from __future__ import annotations
 
+import os
 import socket
 from types import SimpleNamespace
 
@@ -24,24 +25,28 @@ import hermes.milvus_client as mc
 _DIM = 8
 
 
-def _milvus_up(host: str = "localhost", port: int = 19530) -> bool:
+MILVUS_HOST = os.getenv("MILVUS_HOST", "localhost")
+MILVUS_PORT = os.getenv("MILVUS_PORT", "17530")
+
+
+def _milvus_up() -> bool:
     try:
-        with socket.create_connection((host, port), timeout=2):
+        with socket.create_connection((MILVUS_HOST, int(MILVUS_PORT)), timeout=2):
             return True
     except OSError:
         return False
 
 
 @pytest.mark.integration
-@pytest.mark.skipif(not _milvus_up(), reason="dev Milvus not reachable on :19530")
+@pytest.mark.skipif(not _milvus_up(), reason="Milvus test stack not reachable")
 async def test_persist_embedding_grows_row_count_by_n(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from pymilvus import utility
 
     name = "test_111_persist_rowcount"
-    monkeypatch.setenv("MILVUS_HOST", "localhost")
-    monkeypatch.setenv("MILVUS_PORT", "19530")
+    monkeypatch.setenv("MILVUS_HOST", MILVUS_HOST)
+    monkeypatch.setenv("MILVUS_PORT", MILVUS_PORT)
     monkeypatch.setenv("MILVUS_COLLECTION_NAME", name)
     monkeypatch.delenv("LOGOS_EMBEDDING_DIM", raising=False)
 

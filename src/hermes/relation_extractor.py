@@ -17,6 +17,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from logos_config import get_env_value
 
+from hermes.extraction_outcomes import record_extraction_failure
 from hermes.predicate_resolver import get_predicate_vocabulary
 
 logger = logging.getLogger(__name__)
@@ -98,6 +99,11 @@ class SpacyRelationExtractor:
         if len(entities) < 2:
             return []
 
+        from hermes.services import run_spacy_task
+
+        return await run_spacy_task(lambda: self._extract(text, entities))
+
+    def _extract(self, text: str, entities: list[dict]) -> list[dict]:
         nlp = self._get_nlp()
         doc = nlp(text)
 
@@ -269,6 +275,7 @@ class OpenAIRelationExtractor:
                 metadata={"scenario": "relation_extraction"},
             )
         except Exception as e:
+            record_extraction_failure("relation", type(e).__name__)
             logger.warning("OpenAI relation extraction failed: %s", e, exc_info=True)
             return []
 
@@ -287,9 +294,11 @@ class OpenAIRelationExtractor:
                 try:
                     data = json.loads(match.group(1))
                 except json.JSONDecodeError:
+                    record_extraction_failure("relation", "JSONDecodeError")
                     logger.warning("Failed to parse OpenAI relation response")
                     return []
             else:
+                record_extraction_failure("relation", "JSONDecodeError")
                 logger.warning("Failed to parse OpenAI relation response")
                 return []
 

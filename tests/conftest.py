@@ -15,6 +15,8 @@ from fastapi.testclient import TestClient
 
 from hermes.main import app
 
+os.environ.setdefault("OTEL_SDK_DISABLED", "true")
+
 # Re-export shared fixtures from logos_test_utils (optional dependency)
 try:
     from logos_test_utils.fixtures import stack_env  # noqa: F401

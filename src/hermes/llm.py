@@ -5,12 +5,13 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import httpx
 from logos_config import get_env_value
 
 logger = logging.getLogger(__name__)
+ProviderPrepared = Callable[[str, Dict[str, Any]], None]
 
 
 class LLMProviderError(Exception):
@@ -41,6 +42,7 @@ class BaseLLMProvider:
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        on_prepared: Optional[ProviderPrepared] = None,
     ) -> Dict[str, Any]:
         raise NotImplementedError
 
@@ -58,9 +60,15 @@ class EchoProvider(BaseLLMProvider):
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        on_prepared: Optional[ProviderPrepared] = None,
     ) -> Dict[str, Any]:
         del temperature, max_tokens  # Unused but kept for parity with other providers
         model_name = model or self.default_model or "echo-stub"
+        if on_prepared is not None:
+            on_prepared(
+                self.name,
+                {"model": model_name, "messages": messages, "metadata": metadata or {}},
+            )
         transcript = "\n".join(
             f"{msg.get('role', 'user')}: {msg.get('content', '')}" for msg in messages
         ).strip()
@@ -123,6 +131,7 @@ class OpenAIProvider(BaseLLMProvider):
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        on_prepared: Optional[ProviderPrepared] = None,
     ) -> Dict[str, Any]:
         del metadata  # Not used directly, reserved for future routing hints
         model_id = model or self.default_model
@@ -148,6 +157,8 @@ class OpenAIProvider(BaseLLMProvider):
             if max_tokens is not None:
                 payload["max_tokens"] = max_tokens
 
+        if on_prepared is not None:
+            on_prepared(self.name, payload)
         url = f"{self.base_url}/chat/completions"
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -209,6 +220,7 @@ async def generate_completion(
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
     metadata: Optional[Dict[str, Any]] = None,
+    on_prepared: Optional[ProviderPrepared] = None,
 ) -> Dict[str, Any]:
     """Generate a completion using the configured provider."""
     provider_name = (provider_override or get_default_provider_name()).strip().lower()
@@ -222,13 +234,16 @@ async def generate_completion(
     if not messages:
         raise LLMProviderError("At least one message is required to call the LLM.")
 
-    return await provider.generate(
-        messages=messages,
-        model=model,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        metadata=metadata,
-    )
+    kwargs: Dict[str, Any] = {
+        "messages": messages,
+        "model": model,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "metadata": metadata,
+    }
+    if on_prepared is not None:
+        kwargs["on_prepared"] = on_prepared
+    return await provider.generate(**kwargs)
 
 
 def llm_service_health() -> Dict[str, Any]:

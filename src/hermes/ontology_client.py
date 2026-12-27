@@ -11,6 +11,7 @@ import time
 
 import httpx
 from logos_config import get_env_value
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 logger = logging.getLogger(__name__)
 
@@ -71,8 +72,12 @@ async def fetch_type_list(
         return cached
 
     try:
+        headers: dict[str, str] = {}
+        TraceContextTextMapPropagator().inject(headers)
         async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
-            response = await client.get(f"{sophia_url}/api/ontology/node-types")
+            response = await client.get(
+                f"{sophia_url}/api/ontology/node-types", headers=headers
+            )
         if response.status_code != 200:
             logger.warning(
                 "Sophia returned %d for node types, falling back to defaults",

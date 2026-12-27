@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from typing import Any, Protocol, runtime_checkable
 
 import httpx
@@ -60,15 +61,21 @@ class SentenceTransformerProvider:
     def __init__(self, model: str = "all-MiniLM-L6-v2") -> None:
         self._model_name = model
         self._model: Any = None
+        self._model_lock = threading.RLock()
 
     def _load(self) -> Any:
-        if self._model is None:
-            from sentence_transformers import SentenceTransformer
+        with self._model_lock:
+            if self._model is None:
+                from sentence_transformers import SentenceTransformer
 
-            logger.info("Loading sentence-transformers model: %s", self._model_name)
-            self._model = SentenceTransformer(self._model_name)
-            logger.info("Embedding model loaded (dim=%d)", self.dimension)
-        return self._model
+                logger.info("Loading sentence-transformers model: %s", self._model_name)
+                self._model = SentenceTransformer(self._model_name)
+                logger.info("Embedding model loaded (dim=%d)", self.dimension)
+            return self._model
+
+    def _encode(self, texts: str | list[str]) -> Any:
+        with self._model_lock:
+            return self._load().encode(texts)
 
     @property
     def dimension(self) -> int:
@@ -81,14 +88,12 @@ class SentenceTransformerProvider:
         return self._model_name
 
     async def embed(self, text: str) -> list[float]:
-        model = self._load()
-        vec = await asyncio.to_thread(model.encode, text)
+        vec = await asyncio.to_thread(self._encode, text)
         result: list[float] = vec.tolist()
         return result
 
     async def embed_batch(self, texts: list[str]) -> list[list[float]]:
-        model = self._load()
-        vecs = await asyncio.to_thread(model.encode, texts)
+        vecs = await asyncio.to_thread(self._encode, texts)
         return [v.tolist() for v in vecs]
 
 

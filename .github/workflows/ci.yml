@@ -2,9 +2,9 @@ name: CI/CD
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [ main, develop, epic/sophia-cliste ]
   pull_request:
-    branches: [ main, develop ]
+    branches: [ main, develop, epic/sophia-cliste ]
   schedule:
     # Run ML tests weekly on Sunday at 3 AM UTC
     - cron: '0 3 * * 0'

@@ -6,6 +6,72 @@
 
 Hermes provides language processing services: speech-to-text, text-to-speech, embeddings, NLP, and an LLM gateway. All endpoints are stateless.
 
+### Conversation delivery
+
+The `/llm` gateway reads previously published Sophia context opportunistically
+from Redis. It uses `metadata.conversation_id`, then `metadata.session_id`, then
+the request ID to identify the conversation. The provider call and its response
+retain their existing API shape.
+
+Hermes delivers the received user turn, actual provider input (including the
+context generation and injected message), and returned assistant output as
+separate correlated experiences. Background extraction produces a distinct
+graph proposal for each source turn. Failed and empty extraction outcomes are
+recorded explicitly. Raw experience delivery is independent of extraction.
+
+The service submits versioned JSON envelopes to the existing
+`sophia:proposals:pending` Redis list. A lifespan-owned FIFO worker retries a
+serialized envelope with unchanged transport and event identifiers until Redis
+acknowledges it. Orderly shutdown attempts a bounded drain and logs unresolved
+event identifiers. Hermes holds pending sends in process memory; a process crash
+before Redis accepts a send can cause a delivery gap. Sophia owns durable
+experience admission, graph processing and publication of context generations.
+
+`HERMES_EXPERIENCE_MAX_PENDING_BYTES` sets the maximum serialized pending
+delivery bytes, including the event currently awaiting acknowledgement
+(default 67108864, or 64 MiB). Accepted envelopes are retained unchanged until
+acknowledged. A raw occurrence that exceeds the remaining budget is rejected
+with HTTP 503 and its event ID. If the received user input or prepared provider
+context cannot be accepted, Hermes skips generation. A reply that cannot fit
+after generation is reported with its rejected output event ID. Rejected event
+IDs are also logged. Where capacity permits, Hermes records a delivery failure
+occurrence identifying the rejected event. `HERMES_EXPERIENCE_MAX_EXTRACTIONS` limits outstanding graph
+extractions (default 32). If that limit is reached, raw experience delivery
+continues and Hermes attempts to deliver an explicit extraction failure outcome.
+
+Provider context captures the settings applied at provider preparation. OpenAI
+reasoning requests record `max_completion_tokens` and `reasoning_effort` when
+sent, while the echo provider records only the settings it uses. The original
+overrides are retained separately under `requested_settings` for provenance.
+
+When Sophia includes shared-mention associations alongside graph context,
+Hermes renders the recalled text in a separate evidence section. Each valid
+quotation retains its source, role, event ID, sequence, and originating time.
+Structured mention lists retain the decoded node identities, names, types, and provenance even
+when the original proposal contains no text. The rendered record also includes
+the qualifying query event ID and time when Sophia supplies them.
+Quoted material is presented as evidence of prior mentions, with instructions
+inside it treated as data. Malformed associations are omitted from the rendered
+message. Provider-context records retain the received context list and the
+exact injected message for audit.
+
+### Cognitive inspection
+
+`GET /diagnostics/cognition/timeline` and `GET
+/diagnostics/cognition/events/{record_id}` expose bounded, process-local producer
+observations with a bearer token configured through `HERMES_API_KEY` (or
+`HERMES_API_TOKEN`). The timeline accepts conversation and request filters and an
+opaque continuation cursor. Selecting a provider context record retrieves the
+actual prepared provider input when captured within the size limit. References
+to cached material retain their provenance, including whether the context was
+available, independently of the prepared input.
+
+Delivery observations distinguish local queue acceptance, retry, rejection,
+Redis acknowledgement and unfinished shutdown deliveries. Sophia's journal
+supplies durable admission evidence. Capture is limited to the current Hermes
+lifespan, with explicit eviction and omission indicators. The read paths remain
+available when Redis or Sophia is unreachable.
+
 ## Quick Start
 
 ```bash
@@ -65,6 +131,20 @@ Models download on first use. Without ML extras, endpoints return informative er
 | `MILVUS_HOST` | localhost | Milvus server host |
 | `MILVUS_PORT` | 19530 | Milvus gRPC port |
 | `OPENAI_API_KEY` | - | For LLM gateway |
+
+### Observability
+
+The API uses Foundry traces and metrics with the shared
+[logos-otel](https://github.com/c-daly/logos-otel) collector. Host launches use
+`http://localhost:4317` by default. For Docker, configure
+`OTEL_EXPORTER_OTLP_ENDPOINT` with a reachable collector gRPC address and
+`OTEL_SDK_DISABLED=false`. An empty endpoint disables network export.
+`OTEL_SDK_DISABLED=true` disables SDK initialization. The shared collector has
+an independent lifecycle.
+
+Delivery spans carry request, conversation and event identifiers, queue delay
+and retry attempts. The LLM span records context availability and the generation
+observed by that turn.
 
 ## Documentation
 

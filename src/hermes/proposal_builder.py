@@ -6,13 +6,20 @@ can process without reading text.
 """
 
 import asyncio
+import json
 import logging
 import time
 import uuid as uuid_mod
 from datetime import UTC, datetime
 
+from logos_events.language import CommunicativeIntent, RelationIntent
+
 from hermes.combined_extractor import OpenAICombinedExtractor
 from hermes.embedding_provider import get_embedding_provider
+from hermes.extraction_outcomes import (
+    capture_extraction_failures,
+    record_extraction_failure,
+)
 from hermes.name_normalizer import (
     clean_entity_name,
     is_junk_entity_name,
@@ -89,6 +96,42 @@ def _normalize_edge_names(
     return result
 
 
+def _ground_intent_cues(
+    entities: list[dict], text: str, intent: CommunicativeIntent
+) -> list[dict]:
+    """Select the requested canonical cues only when backed by a text span."""
+    query = intent.query
+    names = (
+        (query.anchor_name,) if isinstance(query, RelationIntent) else query.cue_names
+    )
+    requested = {name.casefold() for name in names}
+    grounded = []
+    for entity in entities:
+        name = entity.get("name")
+        start = entity.get("start")
+        end = entity.get("end")
+        if (
+            not isinstance(name, str)
+            or type(start) is not int
+            or type(end) is not int
+            or not 0 <= start < end <= len(text)
+        ):
+            continue
+        if (
+            start > 0
+            and (text[start - 1].isalnum() or text[start - 1] == "_")
+            or end < len(text)
+            and (text[end].isalnum() or text[end] == "_")
+        ):
+            continue
+        observed = text[start:end]
+        norm_name = clean_entity_name(name.lower(), original_name=name)
+        norm_observed = clean_entity_name(observed.lower(), original_name=observed)
+        if norm_name == norm_observed and norm_name.casefold() in requested:
+            grounded.append(entity)
+    return normalize_entities(grounded, text)
+
+
 class ProposalBuilder:
     """Builds structured proposals from conversation turns."""
 
@@ -115,24 +158,54 @@ class ProposalBuilder:
         proposal_id = str(uuid_mod.uuid4())
         now = datetime.now(UTC).isoformat()
 
-        with tracer.start_as_current_span(
-            "proposal_builder.build",
-            attributes={"proposal_id": proposal_id, "text_length": len(text)},
+        with (
+            capture_extraction_failures() as failures,
+            tracer.start_as_current_span(
+                "proposal_builder.build",
+                attributes={"proposal_id": proposal_id, "text_length": len(text)},
+            ),
         ):
             t0 = time.monotonic()
 
             # Detect combined extractor for optimised 2-step pipeline
             ner_provider = get_ner_provider()
 
-            if isinstance(ner_provider, OpenAICombinedExtractor):
+            intent_relation_provider: str | None = None
+            if "language_intent" in metadata:
+                intent = CommunicativeIntent.model_validate_json(
+                    json.dumps(metadata["language_intent"], allow_nan=False)
+                )
+                # A query supplies search cues, never candidate assertion edges.
+                # Combined NER providers may calculate relations internally;
+                # they are discarded and are never embedded or sent to Sophia.
+                with tracer.start_as_current_span("proposal_builder.intent_cues"):
+                    extracted = await self._run_ner(text)
+                    entities = await asyncio.to_thread(
+                        _ground_intent_cues, extracted, text, intent
+                    )
+                t_ner = t_rel = time.monotonic()
+                with tracer.start_as_current_span("proposal_builder.intent_embedding"):
+                    all_embeddings = await self._run_batch_embed(
+                        [e["name"] for e in entities] + [text]
+                    )
+                proposed_edges: list[dict] = []
+                t_emb = time.monotonic()
+                intent_relation_provider = (
+                    "combined_discarded"
+                    if isinstance(ner_provider, OpenAICombinedExtractor)
+                    else "not_requested"
+                )
+            elif isinstance(ner_provider, OpenAICombinedExtractor):
                 # -- Combined pipeline: 1 LLM call + parallel embeddings --
                 with tracer.start_as_current_span("proposal_builder.combined_ner_re"):
                     (
                         entities,
                         raw_edges,
                     ) = await ner_provider.extract_entities_and_relations(text)
-                entities = normalize_entities(entities, text)
-                raw_edges = _normalize_edge_names(raw_edges, entities)
+                entities = await asyncio.to_thread(normalize_entities, entities, text)
+                raw_edges = await asyncio.to_thread(
+                    _normalize_edge_names, raw_edges, entities
+                )
                 t_ner = time.monotonic()
 
                 # All embeddings in parallel: entities + doc + edges
@@ -152,7 +225,7 @@ class ProposalBuilder:
                 # Step 1: NER
                 with tracer.start_as_current_span("proposal_builder.ner"):
                     entities = await self._run_ner(text)
-                entities = normalize_entities(entities, text)
+                entities = await asyncio.to_thread(normalize_entities, entities, text)
                 t_ner = time.monotonic()
 
                 # Step 2: relation extraction + entity/doc embeddings in parallel (legacy only)
@@ -166,7 +239,9 @@ class ProposalBuilder:
                     rel_task = self._run_relation_extraction(text, entities)
                     emb_task = self._run_batch_embed(embed_texts)
                     raw_edges, all_embeddings = await asyncio.gather(rel_task, emb_task)
-                raw_edges = _normalize_edge_names(raw_edges, entities)
+                raw_edges = await asyncio.to_thread(
+                    _normalize_edge_names, raw_edges, entities
+                )
                 t_rel = time.monotonic()
 
                 # Step 3: edge embeddings (needs relation results)
@@ -177,6 +252,7 @@ class ProposalBuilder:
             # Unpack embeddings: first N are entities, last one is document
             entity_embeddings = all_embeddings[: len(entities)]
             if len(entity_embeddings) != len(entities):
+                record_extraction_failure("entity_embedding", "CountMismatch")
                 logger.warning(
                     "Entity embedding count mismatch: %d entities vs %d embeddings",
                     len(entities),
@@ -187,6 +263,8 @@ class ProposalBuilder:
                 if len(all_embeddings) > len(entities)
                 else None
             )
+            if doc_embedding_result is None:
+                record_extraction_failure("document_embedding", "MissingEmbedding")
 
             # Assemble proposed_nodes with their embeddings
             proposed_nodes = []
@@ -211,7 +289,10 @@ class ProposalBuilder:
                 total_duration_ms=round((t_emb - t0) * 1000, 1),
                 entity_count=len(proposed_nodes),
                 edge_count=len(proposed_edges),
+                intent_relation_provider=intent_relation_provider,
             )
+            if failures:
+                pipeline["failures"] = failures
 
             # Merge pipeline into metadata (preserving existing keys)
             enriched_metadata = dict(metadata) if metadata else {}
@@ -241,6 +322,7 @@ class ProposalBuilder:
         total_duration_ms: float,
         entity_count: int,
         edge_count: int,
+        intent_relation_provider: str | None = None,
     ) -> dict:
         """Build pipeline metadata dict with provider info and timing."""
         # Safely read provider names
@@ -250,11 +332,14 @@ class ProposalBuilder:
         except Exception:
             ner_provider_name = "unknown"
 
-        try:
-            rel = get_relation_extractor()
-            relation_provider_name = getattr(rel, "name", type(rel).__name__)
-        except Exception:
-            relation_provider_name = "unknown"
+        if intent_relation_provider is not None:
+            relation_provider_name = intent_relation_provider
+        else:
+            try:
+                rel = get_relation_extractor()
+                relation_provider_name = getattr(rel, "name", type(rel).__name__)
+            except Exception:
+                relation_provider_name = "unknown"
 
         try:
             emb = get_embedding_provider()
@@ -280,7 +365,8 @@ class ProposalBuilder:
             provider = get_ner_provider()
             entities = await provider.extract_entities(text)
             return entities or []
-        except Exception:
+        except Exception as exc:
+            record_extraction_failure("ner", type(exc).__name__)
             logger.warning("NER extraction failed, returning empty entities")
             return []
 
@@ -293,7 +379,8 @@ class ProposalBuilder:
         try:
             extractor = get_relation_extractor()
             return await extractor.extract(text, entities)
-        except Exception:
+        except Exception as exc:
+            record_extraction_failure("relation", type(exc).__name__)
             logger.warning("Relation extraction failed, returning no edges")
             return []
 
@@ -303,7 +390,8 @@ class ProposalBuilder:
             return []
         try:
             return await generate_embeddings_batch(texts)
-        except Exception:
+        except Exception as exc:
+            record_extraction_failure("embedding", type(exc).__name__)
             logger.warning("Batch embedding failed")
             return []
 
@@ -318,13 +406,15 @@ class ProposalBuilder:
         ]
         try:
             embeddings = await generate_embeddings_batch(phrases)
-        except Exception:
+        except Exception as exc:
+            record_extraction_failure("edge_embedding", type(exc).__name__)
             logger.warning(
                 "Batch edge embedding failed, returning edges without embeddings"
             )
             return raw_edges
 
         if len(embeddings) != len(raw_edges):
+            record_extraction_failure("edge_embedding", "CountMismatch")
             logger.warning(
                 "Edge embedding count mismatch: %d edges vs %d embeddings",
                 len(raw_edges),

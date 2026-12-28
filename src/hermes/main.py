@@ -146,7 +146,7 @@ from starlette.middleware.base import (
 )
 from starlette.responses import Response as StarletteResponse
 
-from hermes import __version__, milvus_client
+from hermes import __version__, milvus_client, type_registry
 from hermes.canonical import canonicalize
 from hermes.context_cache import ContextCache, ContextSnapshot, DecisionSnapshot
 from hermes.experience_delivery import (
@@ -421,12 +421,11 @@ async def _service_lifespan(app: FastAPI):  # type: ignore
     global _type_registry, _type_registry_event_bus, _type_registry_listener, _type_registry_redis_client
     global _relation_registry, _relation_registry_event_bus, _relation_registry_listener
     try:
-        from hermes.type_registry import TypeRegistry
         import redis
 
         _redis_config = RedisConfig()
         _type_registry_redis_client = redis.from_url(_redis_config.url)
-        _type_registry = TypeRegistry(_type_registry_redis_client)
+        _type_registry = type_registry.TypeRegistry(_type_registry_redis_client)
         logger.info(
             "TypeRegistry initialized with %d types",
             len(_type_registry.get_type_names()),
@@ -440,12 +439,18 @@ async def _service_lifespan(app: FastAPI):  # type: ignore
             "logos:sophia:proposal_processed",
             _type_registry.on_proposal_processed,
         )
+        _type_registry_event_bus.subscribe(
+            _type_registry.REDIS_KEY, _type_registry.on_proposal_processed
+        )
+        # Catch a Sophia startup write between the initial read and SUBSCRIBE.
+        _type_registry.on_proposal_processed({})
         _type_registry_listener = threading.Thread(
             target=_type_registry_event_bus.listen,
             daemon=True,
             name="type-registry-listener",
         )
         _type_registry_listener.start()
+        type_registry.active_registry = _type_registry
         logger.info("TypeRegistry subscribed to ontology changes")
     except Exception:
         logger.warning(
@@ -485,6 +490,10 @@ async def _service_lifespan(app: FastAPI):  # type: ignore
             "logos:sophia:proposal_processed",
             _relation_registry.on_proposal_processed,
         )
+        _relation_registry_event_bus.subscribe(
+            _relation_registry.REDIS_KEY, _relation_registry.on_proposal_processed
+        )
+        _relation_registry.on_proposal_processed({})
         _relation_registry_listener = threading.Thread(
             target=_relation_registry_event_bus.listen,
             daemon=True,
@@ -547,6 +556,7 @@ async def _service_lifespan(app: FastAPI):  # type: ignore
             pass
     if _type_registry_redis_client is not None:
         _type_registry_redis_client.close()
+    type_registry.active_registry = None
     milvus_client.disconnect_milvus()
 
 

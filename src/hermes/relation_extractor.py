@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from typing import Any, Protocol, runtime_checkable
 
@@ -215,6 +216,68 @@ class SpacyRelationExtractor:
         }
 
 
+def relation_instructions() -> str:
+    """Use the same edge semantics and live vocabulary for both LLM paths."""
+    return (
+        "## One fact per edge\n"
+        "Be thorough. A single sentence can express many relationships, "
+        "even between the same two entities. Read each clause and check "
+        "each entity for every distinct relationship supported by the text. "
+        "Give each fact its own edge. For 'Mira designed and built Atlas', "
+        "extract both Mira --DESIGNED--> Atlas and Mira --BUILT--> Atlas. "
+        "Before returning, check for missed facts and duplicate edges. "
+        "Include only what the text supports.\n\n"
+        "Keep each entity's category in its type field. Omit endpoint types and names "
+        "from the predicate, even if a compound label is in the catalog. "
+        "For 'Sahara is the largest desert in Africa', use "
+        "Sahara (type desert) --LARGEST_IN--> Africa. "
+        "Preserve the comparison and its scope. "
+        "Do not add a typing edge or infer extra facts from the examples.\n\n"
+        + _known_relations_section()
+    )
+
+
+def _known_relations_section() -> str:
+    """Rank the bounded extraction window by Sophia's graph usage counts."""
+    try:
+        from hermes.predicate_resolver import (
+            get_predicate_vocabulary,
+            get_relation_counts,
+        )
+
+        known = get_predicate_vocabulary().known()
+        counts = get_relation_counts()
+    except Exception:
+        logger.warning("H5: predicate vocabulary unavailable; using open RE prompt")
+        return ""
+
+    if not known:
+        return ""
+
+    try:
+        cap = max(0, int(os.getenv("RE_VOCAB_CAP", "150")))
+    except ValueError:
+        logger.warning(
+            "H5: invalid RE_VOCAB_CAP=%r; using default 150",
+            os.getenv("RE_VOCAB_CAP"),
+        )
+        cap = 150
+    # Rank by graph usage (Sophia's snapshot edge_count) so the capped
+    # window advertises the reusable core, not an alphabetical slice;
+    # surfaces without a count (e.g. just minted in-process) rank last.
+    # Alphabetical tiebreak keeps the clause deterministic.
+    vocab = sorted(known, key=lambda s: (-counts.get(s, 0), s))[:cap]
+    if not vocab:  # cap sliced everything away -> open prompt, not an empty clause
+        return ""
+    return (
+        "## Known Relations\n"
+        "Prefer an existing predicate from this list when it expresses a "
+        "single fact without repeating an entity type; only mint a NEW "
+        "UPPER_SNAKE_CASE label when none of these applies:\n"
+        f"{', '.join(vocab)}\n\n"
+    )
+
+
 class OpenAIRelationExtractor:
     """Extract relations using OpenAI chat completions.
 
@@ -267,7 +330,12 @@ class OpenAIRelationExtractor:
         try:
             result = await generate_completion(
                 messages=[
-                    {"role": "system", "content": self._SYSTEM_PROMPT},
+                    {
+                        "role": "system",
+                        "content": self._SYSTEM_PROMPT
+                        + "\n\n"
+                        + relation_instructions(),
+                    },
                     {"role": "user", "content": user_msg},
                 ],
                 temperature=0.0,

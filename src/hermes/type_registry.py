@@ -15,6 +15,15 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+# Shared with the service's type-cluster catalog. Extraction can also run
+# without a service lifespan, in which case it has no Redis hints.
+active_registry: TypeRegistry | None = None
+
+
+def extraction_type_names() -> list[str]:
+    registry = active_registry
+    return registry.extraction_names() if registry is not None else []
+
 
 class TypeRegistry:
     """Thread-safe registry of ontology types, synced from Redis."""
@@ -68,6 +77,20 @@ class TypeRegistry:
         """Return sorted list of known type names."""
         with self._lock:
             return sorted(self._types.keys())
+
+    def extraction_names(self, limit: int = 150) -> list[str]:
+        """Bound prompt size while retaining the complete catalog for clustering."""
+        with self._lock:
+
+            def rank(name: str) -> tuple[int, str]:
+                try:
+                    count = int(self._types[name].get("member_count", 0))
+                except (TypeError, ValueError, OverflowError):
+                    count = 0
+                return -count, name
+
+            names = sorted(self._types, key=rank)
+            return [self._sanitize_type_name(name)[:100] for name in names[:limit]]
 
     def get_type(self, name: str) -> dict | None:
         """Return type properties dict, or None if unknown."""

@@ -79,6 +79,20 @@ class TestTypeRegistryInit:
         result = registry.get_type("person")
         assert result == {"uuid": "t1", "member_count": 10}
 
+    def test_prompt_window_preserves_full_registry(self):
+        redis = MagicMock()
+        redis.get.return_value = json.dumps(
+            {
+                "planet": {"member_count": 8},
+                "dwarf planet": {"member_count": 2},
+                "asteroid": {"member_count": "invalid"},
+                "galaxy\ncluster": {"member_count": 100},
+            }
+        )
+        registry = TypeRegistry(redis)
+        assert registry.extraction_names(limit=2) == ["galaxycluster", "planet"]
+        assert "asteroid" in registry.get_type_names()
+
     def test_get_type_returns_none_for_unknown(self):
         """get_type() returns None for unknown types."""
         mock_redis = MagicMock()

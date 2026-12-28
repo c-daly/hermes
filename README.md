@@ -19,6 +19,12 @@ separate correlated experiences. Background extraction produces a distinct
 graph proposal for each source turn. Failed and empty extraction outcomes are
 recorded explicitly. Raw experience delivery is independent of extraction.
 
+Hermes asks the LLM to extract each distinct fact supported by the text,
+including multiple relationships between the same two entities. For example,
+“Mira designed and built Atlas” gives two edges, `DESIGNED` and `BUILT`.
+Hermes keeps entity categories in the proposed nodes’ type fields. Sophia’s
+Redis catalogs supply type hints and reusable relationship labels.
+
 The service submits versioned JSON envelopes to the existing
 `sophia:proposals:pending` Redis list. A lifespan-owned FIFO worker retries a
 serialized envelope with unchanged transport and event identifiers until Redis

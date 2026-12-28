@@ -77,6 +77,28 @@ class TestOpenAINERProvider:
     """Tests for the OpenAI-based NER provider."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("hints", [[], ["planet"]])
+    async def test_redis_types_and_cold_start_avoid_http(self, monkeypatch, hints):
+        from hermes import ner_provider
+
+        monkeypatch.setattr(ner_provider, "extraction_type_names", lambda: hints)
+        answer = '{"entities":[{"name":"Europa","type":"moon","start":0,"end":6}]}'
+        with (
+            patch("httpx.AsyncClient.get", new_callable=AsyncMock) as fetch,
+            patch("hermes.llm.generate_completion", new_callable=AsyncMock) as complete,
+        ):
+            complete.return_value = {"choices": [{"message": {"content": answer}}]}
+            result = await ner_provider.OpenAINERProvider().extract_entities("Europa")
+        fetch.assert_not_called()
+        prompt = complete.call_args.kwargs["messages"][0]["content"]
+        if hints:
+            assert "planet" in prompt
+            assert result[0]["type"] == "moon"
+        else:
+            assert "entity" in prompt
+            assert result[0]["type"] == "entity"
+
+    @pytest.mark.asyncio
     async def test_extract_entities_success(self):
         from hermes.ner_provider import OpenAINERProvider
 

@@ -1,5 +1,7 @@
 """Tests for ProposalBuilder — builds structured proposals from text."""
 
+import json
+
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -247,6 +249,64 @@ class TestProposalBuilder:
 
         assert proposal["metadata"]["experiment_tags"] == ["baseline", "v2"]
         assert "pipeline" in proposal["metadata"]
+
+    async def test_distinct_predicates_survive_on_the_same_pair(self, monkeypatch):
+        """Check the proposal boundary with a fixed completion containing a duplicate."""
+        from hermes import predicate_resolver
+        from hermes.combined_extractor import OpenAICombinedExtractor
+        from hermes.proposal_builder import ProposalBuilder
+
+        monkeypatch.setattr(
+            predicate_resolver, "_VOCABULARY", predicate_resolver.PredicateVocabulary()
+        )
+        response = {
+            "entities": [
+                {"name": "Inez", "type": "person", "start": 0, "end": 4},
+                {"name": "Solace", "type": "company", "start": 23, "end": 29},
+            ],
+            "relations": [
+                {"source_name": "Inez", "target_name": "Solace", "relation": label}
+                for label in ["FOUNDED", "LEADS", "FOUNDED"]
+            ],
+        }
+        completion = {"choices": [{"message": {"content": json.dumps(response)}}]}
+
+        async def embed(texts):
+            return [
+                {
+                    "embedding": [0.1],
+                    "embedding_id": f"test-{i}",
+                    "dimension": 1,
+                    "model": "test",
+                }
+                for i, _ in enumerate(texts)
+            ]
+
+        extractor = OpenAICombinedExtractor()
+        with (
+            patch("hermes.proposal_builder.get_ner_provider", return_value=extractor),
+            patch(
+                "hermes.proposal_builder.get_relation_extractor", return_value=extractor
+            ),
+            patch(
+                "hermes.proposal_builder.generate_embeddings_batch", side_effect=embed
+            ),
+            patch(
+                "hermes.llm.generate_completion", return_value=completion
+            ) as complete,
+        ):
+            proposal = await ProposalBuilder().build(
+                "Inez founded and leads Solace.", {}
+            )
+
+        assert (
+            "even between the same two entities"
+            in complete.call_args.kwargs["messages"][0]["content"]
+        )
+        assert [
+            (edge["source_name"], edge["relation"], edge["target_name"])
+            for edge in proposal["proposed_edges"]
+        ] == [("inez", "FOUNDED", "solace"), ("inez", "LEADS", "solace")]
 
     async def test_combined_extractor_pipeline(self):
         """When NER provider is OpenAICombinedExtractor, uses 2-step pipeline."""

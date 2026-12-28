@@ -261,15 +261,9 @@ class TestCombinedExtraction:
 
 @pytest.mark.asyncio
 class TestFreeTypingPrompt:
-    """The prompt must not constrain entity types (hermes#148).
+    """Catalog hints must preserve free typing (hermes#148)."""
 
-    The 2026-06-11 ablation measured any type list in the prompt
-    suppressing type_accuracy ~4x (0.457 free vs ~0.12 constrained) and
-    taxing entity/link F1 — and sophia ignores the proposal type field
-    (centroid classification), so the constraint had no consumer.
-    """
-
-    def test_prompt_has_no_entity_types_section(self):
+    def test_prompt_without_registry_has_no_static_entity_types(self):
         from hermes.combined_extractor import OpenAICombinedExtractor
         from hermes.ner_provider import ONTOLOGY_TYPES
 
@@ -284,6 +278,93 @@ class TestFreeTypingPrompt:
         prompt = OpenAICombinedExtractor()._build_system_prompt()
         assert "category you choose" in prompt
         assert "must be one of the types listed above" not in prompt
+
+    def test_live_catalog_and_one_fact_per_edge(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from hermes import predicate_resolver, type_registry
+        from hermes.combined_extractor import OpenAICombinedExtractor
+        from hermes.relation_registry import RelationRegistry
+
+        vocab = predicate_resolver.PredicateVocabulary()
+        monkeypatch.setattr(predicate_resolver, "_VOCABULARY", vocab)
+        monkeypatch.setattr(predicate_resolver, "_RELATION_COUNTS", {})
+        redis = MagicMock()
+        snapshots = {
+            "logos:ontology:types": {
+                "planet": {"uuid": "internal-id", "member_count": 8}
+            },
+            "logos:ontology:relations": {"ORBITS": {"edge_count": 6}},
+        }
+        redis.get.side_effect = lambda key: json.dumps(snapshots[key])
+        types = type_registry.TypeRegistry(redis)
+        monkeypatch.setattr(type_registry, "active_registry", types)
+        relations = RelationRegistry(redis, vocab)
+        extractor = OpenAICombinedExtractor()
+        prompt = extractor._build_system_prompt()
+        assert '"planet"' in prompt and "ORBITS" in prompt
+        assert "internal-id" not in prompt
+        assert "One fact per edge" in prompt
+        assert "LARGEST_IN" in prompt
+        assert "absent from this list" in prompt
+
+        snapshots["logos:ontology:types"] = {"moon": {"member_count": 20}}
+        snapshots["logos:ontology:relations"]["SATELLITE_OF"] = {"edge_count": 13}
+        types.on_proposal_processed({})
+        relations.on_proposal_processed({})
+        prompt = extractor._build_system_prompt()
+        assert '"moon"' in prompt and '"planet"' not in prompt
+        assert "SATELLITE_OF, ORBITS" in prompt
+
+    def test_existing_compound_does_not_override_edge_instructions(self, monkeypatch):
+        from hermes.combined_extractor import OpenAICombinedExtractor
+
+        TestClosedVocabPrompt._patch_vocab(monkeypatch, {"LARGEST_PLANET_IN"})
+        prompt = OpenAICombinedExtractor()._build_system_prompt()
+        assert "LARGEST_PLANET_IN" in prompt
+        assert "without repeating an entity type" in prompt
+        assert "LARGEST_IN" in prompt
+
+    def test_specific_type_and_independent_facts_survive_parsing(self, monkeypatch):
+        from hermes import predicate_resolver
+        from hermes.combined_extractor import OpenAICombinedExtractor
+
+        monkeypatch.setattr(
+            predicate_resolver, "_VOCABULARY", predicate_resolver.PredicateVocabulary()
+        )
+
+        text = "Jupiter is the largest planet in the solar system and orbits the Sun."
+        entities = [
+            {
+                "name": name,
+                "type": hint,
+                "start": text.index(name),
+                "end": text.index(name) + len(name),
+            }
+            for name, hint in [
+                ("Jupiter", "planet"),
+                ("solar system", "system"),
+                ("Sun", "star"),
+            ]
+        ]
+        edges = [
+            {
+                "source_name": "Jupiter",
+                "target_name": target,
+                "relation": label,
+                "confidence": 0.9,
+                "bidirectional": False,
+            }
+            for target, label in [("solar system", "LARGEST_IN"), ("Sun", "ORBITS")]
+        ]
+        nodes, relations = OpenAICombinedExtractor._parse_combined_response(
+            json.dumps({"entities": entities, "relations": edges}), text
+        )
+        assert nodes[0]["type"] == "planet"
+        assert {(r["relation"], r["target_name"]) for r in relations} == {
+            ("LARGEST_IN", "solar system"),
+            ("ORBITS", "Sun"),
+        }
 
     async def test_extraction_runs_without_ontology_client(self):
         from hermes.combined_extractor import OpenAICombinedExtractor

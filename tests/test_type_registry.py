@@ -2,10 +2,37 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
+from threading import Event
 from unittest.mock import MagicMock
 
 from hermes.type_registry import TypeRegistry
+
+
+def test_extraction_reads_previous_snapshot_during_stalled_reload() -> None:
+    redis = MagicMock()
+    redis.get.return_value = '{"planet": {}}'
+    registry = TypeRegistry(redis)
+    started, release = Event(), Event()
+
+    def slow_get(key: str) -> str:
+        started.set()
+        assert release.wait(5)
+        return '{"star": {}}'
+
+    redis.get.side_effect = slow_get
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        refresh = pool.submit(registry.on_proposal_processed, {})
+        try:
+            assert started.wait(2)
+            assert pool.submit(registry.extraction_names).result(timeout=2) == [
+                "planet"
+            ]
+        finally:
+            release.set()
+        refresh.result(timeout=2)
+    assert registry.extraction_names() == ["star"]
 
 
 class TestTypeRegistryInit:
@@ -78,6 +105,20 @@ class TestTypeRegistryInit:
 
         result = registry.get_type("person")
         assert result == {"uuid": "t1", "member_count": 10}
+
+    def test_prompt_window_preserves_full_registry(self):
+        redis = MagicMock()
+        redis.get.return_value = json.dumps(
+            {
+                "planet": {"member_count": 8},
+                "dwarf planet": {"member_count": 2},
+                "asteroid": {"member_count": "invalid"},
+                "galaxy\ncluster": {"member_count": 100},
+            }
+        )
+        registry = TypeRegistry(redis)
+        assert registry.extraction_names(limit=2) == ["galaxycluster", "planet"]
+        assert "asteroid" in registry.get_type_names()
 
     def test_get_type_returns_none_for_unknown(self):
         """get_type() returns None for unknown types."""

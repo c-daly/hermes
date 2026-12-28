@@ -2,10 +2,37 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
+from threading import Event
 from unittest.mock import MagicMock
 
 from hermes.type_registry import TypeRegistry
+
+
+def test_extraction_reads_previous_snapshot_during_stalled_reload() -> None:
+    redis = MagicMock()
+    redis.get.return_value = '{"planet": {}}'
+    registry = TypeRegistry(redis)
+    started, release = Event(), Event()
+
+    def slow_get(key: str) -> str:
+        started.set()
+        assert release.wait(5)
+        return '{"star": {}}'
+
+    redis.get.side_effect = slow_get
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        refresh = pool.submit(registry.on_proposal_processed, {})
+        try:
+            assert started.wait(2)
+            assert pool.submit(registry.extraction_names).result(timeout=2) == [
+                "planet"
+            ]
+        finally:
+            release.set()
+        refresh.result(timeout=2)
+    assert registry.extraction_names() == ["star"]
 
 
 class TestTypeRegistryInit:

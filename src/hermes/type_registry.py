@@ -32,44 +32,32 @@ class TypeRegistry:
 
     def __init__(self, redis_client: Any) -> None:
         self._redis = redis_client
+        self._reload_lock = threading.Lock()
         self._lock = threading.Lock()
         self._types: dict[str, dict] = {}
         self._load_from_redis()
 
     def _load_from_redis(self) -> None:
-        """Load type snapshot from Redis.
-
-        The entire read-parse-assign sequence is performed under the lock
-        to prevent TOCTOU races where a slower concurrent reload could
-        overwrite the registry with a stale snapshot.
-        """
+        """Serialize refreshes while prompt readers keep the last complete catalog."""
         try:
-            with self._lock:
+            with self._reload_lock:
                 raw = self._redis.get(self.REDIS_KEY)
-                if raw is not None:
-                    data = json.loads(raw)
-                    if not isinstance(data, dict):
-                        logger.error(
-                            "TypeRegistry: invalid snapshot type %s (expected dict)",
-                            type(data).__name__,
-                        )
-                        self._types = {}
-                    else:
-                        validated = {
-                            k: v for k, v in data.items() if isinstance(v, dict)
-                        }
-                        if len(validated) != len(data):
-                            logger.warning(
-                                "TypeRegistry: dropped %d non-dict entries from snapshot",
-                                len(data) - len(validated),
-                            )
-                        self._types = validated
-                        logger.info(
-                            "TypeRegistry loaded %d types from Redis", len(self._types)
-                        )
-                else:
-                    self._types = {}
-                    logger.info("TypeRegistry: no snapshot in Redis, cleared to empty")
+                data = json.loads(raw) if raw is not None else {}
+                if not isinstance(data, dict):
+                    logger.error(
+                        "TypeRegistry: invalid snapshot type %s (expected dict)",
+                        type(data).__name__,
+                    )
+                    data = {}
+                validated = {k: v for k, v in data.items() if isinstance(v, dict)}
+                if len(validated) != len(data):
+                    logger.warning(
+                        "TypeRegistry: dropped %d non-dict entries from snapshot",
+                        len(data) - len(validated),
+                    )
+                with self._lock:
+                    self._types = validated
+                logger.info("TypeRegistry loaded %d types from Redis", len(validated))
         except Exception:
             logger.exception("TypeRegistry: failed to load from Redis")
 

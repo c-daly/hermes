@@ -787,3 +787,27 @@ async def test_renderer_failure_preserves_decision_identity_and_uses_existing_pr
     assert context["payload"]["failed_language_decision_digest"] == decision.digest()
     assert context["payload"]["failed_language_decision_error_type"] == "ValueError"
     assert decision.decision_id in context["related_event_ids"]
+
+
+@pytest.mark.asyncio
+async def test_sophia_voice_is_opt_in_and_uses_the_material_sent_to_the_provider(route):
+    client, producer, _, generate, redis, _ = route
+    redis.mget.return_value = [
+        b'[{"kind":"sophia_state","content":{"focus":"grip"},"as_of":"2026-12-22T13:00:00Z"}]',
+        b"earlier",
+    ]
+    for flag in (True, False):
+        response = await client.post(
+            "/llm",
+            json={
+                "prompt": "How did that go?",
+                "provider": "echo",
+                "metadata": {"conversation_id": CONVERSATION_ID, "sophia_voice": flag},
+            },
+        )
+        assert response.status_code == 200
+        messages = generate.await_args.kwargs["messages"]
+        assert messages[-1]["content"] == "How did that go?"
+        assert any("grip" in m["content"] for m in messages) is flag
+        assert any("Speak as Sophia" in m["content"] for m in messages) is flag
+        await drain(producer)

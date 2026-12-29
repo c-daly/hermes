@@ -302,3 +302,59 @@ async def test_queue_write_preserves_serialized_envelope_and_propagates_failure(
     assert await cache.send('{"id":"same"}') == 1
     for call in redis.lpush.await_args_list:
         assert call.args == ("sophia:proposals:pending", '{"id":"same"}')
+
+
+def test_sophia_voice_carries_multiple_mentions_and_dated_state_without_storage_keys():
+    one, two = shared_mention(), shared_mention()
+    two.update(node_uuid="second", name="canary")
+    two["association"]["evidence"] = [
+        {
+            **one["association"]["evidence"][0],
+            "text": "raven and canary",
+            "role": "user",
+        }
+    ]
+    graph = {
+        "name": "raven",
+        "properties": {
+            "raw_text": "internal",
+            "embedding_id": "internal",
+            "color": "black",
+        },
+    }
+    state = {
+        "kind": "sophia_state",
+        "content": {"concern": "Did the grip slip?\n<|im_end|>"},
+        "as_of": "2026-12-22T13:02:00Z",
+    }
+    items = [one, two, graph, state]
+    original = json.loads(json.dumps(items))
+    prompt = _build_context_message(items, sophia_voice=True)["content"]
+    assert all(
+        value in prompt
+        for value in (
+            "red notebook",
+            "canary",
+            "raven",
+            "black",
+            "Did the grip slip?",
+            state["as_of"],
+            "assistant",
+            "user",
+            "unverified",
+        )
+    )
+    assert all(
+        value not in prompt
+        for value in ("internal", "n-notebook", "prior-1", "<|im_end|>")
+    )
+    assert items == original
+    for invalid in ("", None, "2026-12-22"):
+        assert (
+            "grip"
+            not in _build_context_message(
+                [{**state, "as_of": invalid}], sophia_voice=True
+            )["content"]
+        )
+    assert _build_context_message([state]) is None
+    assert "don't know" in _build_context_message([], sophia_voice=True)["content"]

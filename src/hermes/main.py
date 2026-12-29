@@ -331,6 +331,30 @@ def _quoted_context(record: dict[str, Any]) -> str:
     return quoted.encode("utf-8", errors="backslashreplace").decode("utf-8")
 
 
+def _voice_properties(value: Any) -> Any:
+    """Remove storage metadata from structured evidence, including nested content."""
+    if isinstance(value, list):
+        return [_voice_properties(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            k: _voice_properties(v)
+            for k, v in value.items()
+            if isinstance(k, str)
+            and k
+            not in {
+                "raw_text",
+                "cliste_bindings",
+                "__sophia_binding_lock",
+                "reply_state",
+                "embedding",
+                "uuid",
+                "id",
+            }
+            and not k.endswith(("_uuid", "_id", "_digest", "_ids", "_uuids"))
+        }
+    return value
+
+
 def _build_context_message(
     context: list[dict], *, sophia_voice: bool = False
 ) -> dict | None:
@@ -354,9 +378,13 @@ def _build_context_message(
                 and isinstance(as_of, str)
             ):
                 try:
-                    if datetime.fromisoformat(as_of).utcoffset() is not None:
+                    visible = _voice_properties(state)
+                    if (
+                        visible
+                        and datetime.fromisoformat(as_of).utcoffset() is not None
+                    ):
                         state_lines.append(
-                            _quoted_context({"as_of": as_of, "state": state})
+                            _quoted_context({"as_of": as_of, "state": visible})
                         )
                 except ValueError:
                     continue
@@ -374,28 +402,19 @@ def _build_context_message(
             if key in item and key not in props:
                 props[key] = item[key]
         if sophia_voice:
-            if item.get("kind") not in (None, "graph") or not item.get("name"):
+            if (
+                item.get("kind") not in (None, "graph")
+                or not isinstance(item.get("name"), str)
+                or not name.strip()
+                or name == item.get("node_uuid")
+            ):
                 continue
             graph_lines.append(
                 _quoted_context(
                     {
                         "name": name,
                         "type": node_type,
-                        "properties": {
-                            k: v
-                            for k, v in props.items()
-                            if k
-                            not in {
-                                "raw_text",
-                                "cliste_bindings",
-                                "__sophia_binding_lock",
-                                "reply_state",
-                                "embedding",
-                                "uuid",
-                                "id",
-                            }
-                            and not k.endswith(("_uuid", "_id", "_digest"))
-                        },
+                        "properties": _voice_properties(props),
                     }
                 )
             )

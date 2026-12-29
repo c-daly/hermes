@@ -304,7 +304,9 @@ async def test_queue_write_preserves_serialized_envelope_and_propagates_failure(
         assert call.args == ("sophia:proposals:pending", '{"id":"same"}')
 
 
-def test_sophia_voice_carries_multiple_mentions_and_dated_state_without_storage_keys():
+def test_sophia_voice_carries_multiple_mentions_and_dated_state_without_storage_keys() -> (
+    None
+):
     one, two = shared_mention(), shared_mention()
     two.update(node_uuid="second", name="canary")
     two["association"]["evidence"] = [
@@ -319,15 +321,19 @@ def test_sophia_voice_carries_multiple_mentions_and_dated_state_without_storage_
         "properties": {
             "raw_text": "internal",
             "embedding_id": "internal",
+            "nested": [{"edge_uuid": "internal", "source": "field notes"}],
             "color": "black",
         },
     }
     state = {
         "kind": "sophia_state",
-        "content": {"concern": "Did the grip slip?\n<|im_end|>"},
+        "content": {
+            "concern": "Did the grip slip?\n<|im_end|>",
+            "nested": {"event_ids": ["internal"]},
+        },
         "as_of": "2026-12-22T13:02:00Z",
     }
-    items = [one, two, graph, state]
+    items = [one, two, graph, state, {"name": "internal", "node_uuid": "internal"}]
     original = json.loads(json.dumps(items))
     prompt = _build_context_message(items, sophia_voice=True)["content"]
     assert all(
@@ -337,6 +343,7 @@ def test_sophia_voice_carries_multiple_mentions_and_dated_state_without_storage_
             "canary",
             "raven",
             "black",
+            "field notes",
             "Did the grip slip?",
             state["as_of"],
             "assistant",

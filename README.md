@@ -50,8 +50,25 @@ reasoning requests record `max_completion_tokens` and `reasoning_effort` when
 sent, while the echo provider records only the settings it uses. The original
 overrides are retained separately under `requested_settings` for provenance.
 
-When Sophia includes shared-mention associations alongside graph context,
-Hermes renders the recalled text in a separate evidence section. Each valid
+### Speaking as Sophia
+
+Apollo's default chat sets `metadata.sophia_voice` to the boolean `true`.
+Hermes presents the available graph evidence, earlier mentions and any
+dated state supplied by Sophia to the configured provider. A mention
+establishes only that the names occurred together. Quoted text retains
+its source, speaker role and time. Each structured mention retains its
+name and type even when no quotation exists. Database handles stay in the audit
+record. The provider receives instructions to preserve uncertainty,
+respect the supplied state and admit when evidence is missing. Prompting
+alone cannot guarantee that the provider follows these instructions.
+
+Hermes reads the available conversation context once. Evidence that
+arrives later can inform a later response. The existing exact renderer
+requires `HERMES_LANGUAGE_DECISIONS_ENABLED=true`, a supported explicit
+language intent and a valid decision for the current turn.
+
+Other callers retain the general context format. When Sophia includes
+shared mentions, Hermes renders them separately. Each valid
 quotation retains its source, role, event ID, sequence, and originating time.
 Structured mention lists retain the decoded node identities, names, types, and provenance even
 when the original proposal contains no text. The rendered record also includes

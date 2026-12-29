@@ -56,7 +56,8 @@ Apollo's default chat sets `metadata.sophia_voice` to the boolean `true`.
 Hermes presents the available graph evidence, earlier mentions and any
 dated state supplied by Sophia to the configured provider. A mention
 establishes only that the names occurred together. Quoted text retains
-its source, speaker role and time. Database handles stay in the audit
+its source, speaker role and time. Each structured mention retains its
+name and type even when no quotation exists. Database handles stay in the audit
 record. The provider receives instructions to preserve uncertainty,
 respect the supplied state and admit when evidence is missing. Prompting
 alone cannot guarantee that the provider follows these instructions.

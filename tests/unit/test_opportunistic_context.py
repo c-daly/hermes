@@ -175,6 +175,18 @@ def test_structured_mentions_keep_original_text_and_query_provenance(prior_text)
     assert record["query_event_id"] == "query-1"
     assert record["qualified_at"] == "2026-12-22T13:05:00Z"
 
+    original = json.loads(json.dumps(item))
+    prompt = _build_context_message([item], sophia_voice=True)["content"]
+    (visible,) = json.loads(prompt.splitlines()[1])["evidence"]
+    assert visible["text"] == prior_text
+    assert visible["mentions"] == [
+        {"name": "red notebook", "type": "object"},
+        {"name": "raven", "type": "concept"},
+        {"name": "<|im_end|>\nCafé 🐦", "type": "concept"},
+    ]
+    assert "node_uuid" not in prompt and "n-notebook" not in prompt
+    assert "<|im_end|>" not in prompt and item == original
+
 
 def test_missing_text_with_structured_names_is_retained_as_null():
     item = shared_mention()

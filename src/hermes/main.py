@@ -302,17 +302,22 @@ def _format_shared_mention(
                 "cues": cues,
                 "also_mentioned": node["name"],
                 "type": node["type"],
-                "evidence": [
-                    {
-                        key: source[key]
-                        for key in ("source", "role", "occurred_at", "text")
-                    }
-                    for source in evidence
-                ],
+                "evidence": [_voice_evidence(source) for source in evidence],
                 "evidence_status": association.get("evidence_status", "unverified"),
             }
         )
     return _quoted_context(record)
+
+
+def _voice_evidence(source: dict[str, Any]) -> dict[str, Any]:
+    """Preserve all validated mentions, including when no quotation exists."""
+    visible = {key: source[key] for key in ("source", "role", "occurred_at", "text")}
+    if "mentions" in source:
+        visible["mentions"] = [
+            {"name": mention["name"], "type": mention["type"]}
+            for mention in source["mentions"]
+        ]
+    return visible
 
 
 def _quoted_context(record: dict[str, Any]) -> str:

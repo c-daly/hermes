@@ -257,6 +257,38 @@ async def test_failed_extraction_does_not_prevent_raw_turns_or_delay_response(
 
 
 @pytest.mark.asyncio
+async def test_unconfigured_extraction_delivers_correlated_skips(
+    producer_fixture, monkeypatch
+):
+    from hermes.proposal_builder import ProposalBuilder
+
+    client, producer, _, builder, _, events = producer_fixture
+    monkeypatch.setattr("hermes.proposal_builder.ner_configured", lambda: False)
+    monkeypatch.setattr(
+        "hermes.proposal_builder.text_embeddings_configured", lambda: False
+    )
+    builder.build.side_effect = ProposalBuilder().build
+    response = await client.post("/llm", json={"prompt": USER_TEXT})
+    assert response.status_code == 200
+    await drain(producer)
+    for role, text in (("user", USER_TEXT), ("assistant", REPLY)):
+        (proposal,) = (
+            e
+            for e in events
+            if e["experience_kind"] == "proposal" and e["role"] == role
+        )
+        (outcome,) = (
+            e
+            for e in events
+            if e["experience_kind"] == "processing_result" and e["role"] == role
+        )
+        assert outcome["payload"]["status"] == "skipped"
+        assert not outcome["payload"]["failures"]
+        assert outcome["payload"]["text"] == proposal["payload"]["raw_text"] == text
+        assert proposal["event_id"] in outcome["related_event_ids"]
+
+
+@pytest.mark.asyncio
 async def test_empty_extractions_deliver_graph_proposals_and_explicit_outcomes(
     producer_fixture,
 ):

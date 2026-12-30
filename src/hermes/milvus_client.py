@@ -12,6 +12,8 @@ from typing import Any, Optional
 
 from logos_config import get_env_value
 
+from hermes.embedding_provider import text_embeddings_configured
+
 logger = logging.getLogger(__name__)
 
 # Try importing Milvus library
@@ -328,6 +330,10 @@ def initialize_milvus() -> bool:
     # Try to connect
     if not connect_milvus():
         logger.warning("Milvus connection failed, persistence will be disabled")
+        return False
+
+    if not text_embeddings_configured():
+        logger.info("Milvus connected without a configured text embedding provider")
         return False
 
     # Ensure collection exists

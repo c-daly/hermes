@@ -513,18 +513,22 @@ class ExperienceProducer:
                     turn, role, text, related, "failed", "DeliveryRejected"
                 )
                 return
-            failures = proposal["metadata"].get("pipeline", {}).get("failures", [])
+            pipeline = proposal["metadata"].get("pipeline", {})
+            failures = pipeline.get("failures", [])
             empty = not proposal.get("proposed_nodes") and not proposal.get(
                 "proposed_edges"
             )
             if failures or empty:
+                status = "failed" if failures else "empty"
+                if not failures and pipeline.get("status") == "skipped":
+                    status = "skipped"
                 self.emit(
                     turn.envelope(
                         f"{role}-extraction-result",
                         "processing_result",
                         role,
                         {
-                            "status": "failed" if failures else "empty",
+                            "status": status,
                             "stage": "extraction",
                             "text": text,
                             "failures": failures,

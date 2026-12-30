@@ -9,6 +9,7 @@ spaCy (local) or OpenAI (API). The active provider is selected via env vars:
 
 from __future__ import annotations
 
+from importlib.util import find_spec
 import json
 import logging
 import re
@@ -294,6 +295,15 @@ def _detect_backend() -> str:
     if has_key:
         return "combined"
     return "spacy"
+
+
+def ner_configured() -> bool:
+    """Distinguish an absent optional default from an explicitly selected provider."""
+    return bool(
+        get_env_value("NER_PROVIDER")
+        or _detect_backend() != "spacy"
+        or find_spec("spacy") is not None
+    )
 
 
 def get_ner_provider() -> NERProvider:

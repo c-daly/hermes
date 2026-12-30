@@ -263,6 +263,7 @@ async def test_unconfigured_extraction_delivers_correlated_skips(
     from hermes.proposal_builder import ProposalBuilder
 
     client, producer, _, builder, _, events = producer_fixture
+    monkeypatch.delenv("RELATION_EXTRACTOR", raising=False)
     monkeypatch.setattr("hermes.proposal_builder.ner_configured", lambda: False)
     monkeypatch.setattr(
         "hermes.proposal_builder.text_embeddings_configured", lambda: False

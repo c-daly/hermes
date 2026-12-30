@@ -12,10 +12,11 @@ import time
 import uuid as uuid_mod
 from datetime import UTC, datetime
 
+from logos_config import get_env_value
 from logos_events.language import CommunicativeIntent, RelationIntent
 
 from hermes.combined_extractor import OpenAICombinedExtractor
-from hermes.embedding_provider import get_embedding_provider
+from hermes.embedding_provider import get_embedding_provider, text_embeddings_configured
 from hermes.extraction_outcomes import (
     capture_extraction_failures,
     record_extraction_failure,
@@ -25,7 +26,7 @@ from hermes.name_normalizer import (
     is_junk_entity_name,
     normalize_entities,
 )
-from hermes.ner_provider import get_ner_provider
+from hermes.ner_provider import get_ner_provider, ner_configured
 from hermes.relation_extractor import get_relation_extractor
 from hermes.services import generate_embeddings_batch
 
@@ -167,14 +168,28 @@ class ProposalBuilder:
         ):
             t0 = time.monotonic()
 
-            # Detect combined extractor for optimised 2-step pipeline
-            ner_provider = get_ner_provider()
-
             intent_relation_provider: str | None = None
+            intent = None
             if "language_intent" in metadata:
                 intent = CommunicativeIntent.model_validate_json(
                     json.dumps(metadata["language_intent"], allow_nan=False)
                 )
+
+            # Even a speech-only installation delivers the correlated proposal.
+            # No configured extraction is distinct from a failed or empty search.
+            skipped = not (
+                ner_configured()
+                or text_embeddings_configured()
+                or get_env_value("RELATION_EXTRACTOR")
+            )
+            ner_provider = None if skipped else get_ner_provider()
+            entities: list[dict]
+            proposed_edges: list[dict] = []
+            all_embeddings: list[dict]
+            if skipped:
+                entities, all_embeddings = [], []
+                t_ner = t_rel = t_emb = time.monotonic()
+            elif intent is not None:
                 # A query supplies search cues, never candidate assertion edges.
                 # Combined NER providers may calculate relations internally;
                 # they are discarded and are never embedded or sent to Sophia.
@@ -188,7 +203,6 @@ class ProposalBuilder:
                     all_embeddings = await self._run_batch_embed(
                         [e["name"] for e in entities] + [text]
                     )
-                proposed_edges: list[dict] = []
                 t_emb = time.monotonic()
                 intent_relation_provider = (
                     "combined_discarded"
@@ -263,7 +277,7 @@ class ProposalBuilder:
                 if len(all_embeddings) > len(entities)
                 else None
             )
-            if doc_embedding_result is None:
+            if doc_embedding_result is None and not skipped:
                 record_extraction_failure("document_embedding", "MissingEmbedding")
 
             # Assemble proposed_nodes with their embeddings
@@ -290,6 +304,7 @@ class ProposalBuilder:
                 entity_count=len(proposed_nodes),
                 edge_count=len(proposed_edges),
                 intent_relation_provider=intent_relation_provider,
+                skipped=skipped,
             )
             if failures:
                 pipeline["failures"] = failures
@@ -323,8 +338,18 @@ class ProposalBuilder:
         entity_count: int,
         edge_count: int,
         intent_relation_provider: str | None = None,
+        skipped: bool = False,
     ) -> dict:
         """Build pipeline metadata dict with provider info and timing."""
+        if skipped:
+            return {
+                "status": "skipped",
+                "reason": "not_configured",
+                "entity_count": 0,
+                "edge_count": 0,
+                "total_duration_ms": total_duration_ms,
+            }
+
         # Safely read provider names
         try:
             ner = get_ner_provider()

@@ -14,6 +14,7 @@ selected via env vars:
 from __future__ import annotations
 
 import asyncio
+from importlib.util import find_spec
 import logging
 import threading
 from typing import Any, Protocol, runtime_checkable
@@ -201,6 +202,16 @@ def _detect_backend() -> str:
     if has_key:
         return "openai"
     return "sentence-transformers"
+
+
+def text_embeddings_configured() -> bool:
+    """An explicit model must be tried even if its installation is broken."""
+    return bool(
+        get_env_value("EMBEDDING_PROVIDER")
+        or get_env_value("EMBEDDING_MODEL")
+        or _detect_backend() != "sentence-transformers"
+        or find_spec("sentence_transformers") is not None
+    )
 
 
 def get_embedding_provider() -> TextEmbeddingProvider:

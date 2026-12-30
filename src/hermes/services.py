@@ -4,6 +4,7 @@ This module contains the actual implementations for STT, TTS, NLP, and embedding
 """
 
 import asyncio
+from importlib.util import find_spec
 import logging
 import tempfile
 import threading
@@ -17,40 +18,11 @@ from hermes.llm import ProviderPrepared, generate_completion, llm_service_health
 
 logger = logging.getLogger(__name__)
 
-# Try importing ML libraries
-try:
-    import whisper
-
-    WHISPER_AVAILABLE = True
-except ImportError:
-    WHISPER_AVAILABLE = False
-    logger.warning("Whisper not available. Install with: pip install openai-whisper")
-
-try:
-    from TTS.api import TTS
-
-    TTS_AVAILABLE = True
-except ImportError:
-    TTS_AVAILABLE = False
-    logger.warning("TTS not available. Install with: pip install TTS")
-
-try:
-    import spacy
-
-    SPACY_AVAILABLE = True
-except ImportError:
-    SPACY_AVAILABLE = False
-    logger.warning("spaCy not available. Install with: pip install spacy")
-
-try:
-    from sentence_transformers import SentenceTransformer
-
-    SENTENCE_TRANSFORMERS_AVAILABLE = True
-except ImportError:
-    SENTENCE_TRANSFORMERS_AVAILABLE = False
-    logger.warning(
-        "sentence-transformers not available. Install with: pip install sentence-transformers"
-    )
+# Local models are optional. Only import a package when a caller uses it.
+WHISPER_AVAILABLE = find_spec("whisper") is not None
+TTS_AVAILABLE = find_spec("TTS") is not None
+SPACY_AVAILABLE = find_spec("spacy") is not None
+SENTENCE_TRANSFORMERS_AVAILABLE = find_spec("sentence_transformers") is not None
 
 
 # Global model instances (lazy loaded)
@@ -81,6 +53,8 @@ def get_whisper_model() -> Any:
 
     global _whisper_model
     if _whisper_model is None:
+        import whisper
+
         logger.info("Loading Whisper model (base)...")
         _whisper_model = whisper.load_model("base")
         logger.info("Whisper model loaded successfully")
@@ -96,6 +70,8 @@ def get_tts_model() -> Any:
 
     global _tts_model
     if _tts_model is None:
+        from TTS.api import TTS
+
         logger.info("Loading TTS model...")
         # Use a lightweight English TTS model
         _tts_model = TTS(
@@ -115,6 +91,8 @@ def get_spacy_model() -> Any:
     global _spacy_model
     with _spacy_lock:
         if _spacy_model is None:
+            import spacy
+
             logger.info("Loading spaCy model...")
             try:
                 _spacy_model = spacy.load("en_core_web_sm")
@@ -143,6 +121,8 @@ def get_embedding_model() -> Any:
 
     global _embedding_model
     if _embedding_model is None:
+        from sentence_transformers import SentenceTransformer
+
         logger.info("Loading sentence-transformers model...")
         _embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
         logger.info("Embedding model loaded successfully")

@@ -407,6 +407,17 @@ async def test_sophia_can_hear_an_earlier_utterance_without_any_graph(
         record["context"][0]["association"]["evidence"][0]["event_id"]
         == "original-utterance"
     )
+    records = producer.inspection.timeline(
+        conversation_id=CONVERSATION_ID, request_id=None, cursor=None, limit=100
+    ).records
+    prepared = next(item for item in records if item.outcome == "prepared")
+    assert [
+        (ref.kind, ref.relation, ref.id)
+        for ref in prepared.detail.association_references
+    ] == [
+        ("experience", "cached_cue", recall["cue_event_id"]),
+        ("experience", "cached_support", "original-utterance"),
+    ]
 
 
 @pytest.mark.asyncio

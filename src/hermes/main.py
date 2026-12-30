@@ -360,6 +360,30 @@ def _voice_properties(value: Any) -> Any:
     return value
 
 
+def _voice_graph_properties(props: dict[str, Any]) -> dict[str, Any]:
+    """Omit graph bookkeeping while retaining when and how evidence arose."""
+    hidden = {
+        "created",
+        "updated",
+        "created_at",
+        "updated_at",
+        "experience_generation",
+        "proposal_processing_step",
+    }
+    # Only Hermes' extracted mentions use these fields as character offsets.
+    # Other nodes and nested facts may describe real start and end times.
+    text, start, end = props.get("raw_text"), props.get("start"), props.get("end")
+    if (
+        "hermes_type_hint" in props
+        and isinstance(text, str)
+        and type(start) is int
+        and type(end) is int
+        and 0 <= start < end <= len(text)
+    ):
+        hidden.update(("start", "end"))
+    return {k: v for k, v in _voice_properties(props).items() if k not in hidden}
+
+
 def _build_context_message(
     context: list[dict], *, sophia_voice: bool = False
 ) -> dict | None:
@@ -419,7 +443,7 @@ def _build_context_message(
                     {
                         "name": name,
                         "type": node_type,
-                        "properties": _voice_properties(props),
+                        "properties": _voice_graph_properties(props),
                     }
                 )
             )

@@ -316,6 +316,52 @@ async def test_queue_write_preserves_serialized_envelope_and_propagates_failure(
         assert call.args == ("sophia:proposals:pending", '{"id":"same"}')
 
 
+def test_voice_keeps_graph_evidence_outside_the_storage_envelope() -> None:
+    facts = {
+        "experience_occurred_at": "2026-12-22T13:02:00Z",
+        "experience_produced_at": "2026-12-22T13:02:01Z",
+        "experience_role": "user",
+        "source": "hermes",
+        "confidence": 0.7,
+        "derivation": "observed",
+        "journey": {"start": 1, "end": 4, "created": "Tuesday"},
+    }
+    props = {
+        **facts,
+        "created": "2026-12-22T13:02:02Z",
+        "updated": "2026-12-22T13:02:03Z",
+        "experience_generation": "opaque-revision",
+        "proposal_processing_step": "node:0",
+        "raw_text": "Maya visited Bristol.",
+        "hermes_type_hint": "entity",
+        "start": 0,
+        "end": 4,
+    }
+    node = {"name": "maya", "type": "entity", "properties": props}
+    original = json.loads(json.dumps(node))
+    message = _build_context_message([node], sophia_voice=True)
+    evidence = json.loads(message["content"].splitlines()[1])
+    assert evidence == {
+        "name": "maya",
+        "type": "entity",
+        "properties": {**facts, "hermes_type_hint": "entity"},
+    }
+    assert node == original
+
+
+def test_voice_preserves_domain_intervals_and_state_dates() -> None:
+    interval = {"start": 10, "end": 30}
+    state = {
+        "kind": "sophia_state",
+        "as_of": "2026-12-22T13:02:00Z",
+        "content": {"created": "yesterday", "updated": "today", **interval},
+    }
+    node = {"name": "wait", "properties": interval}
+    prompt = _build_context_message([node, state], sophia_voice=True)["content"]
+    assert json.loads(prompt.splitlines()[1])["properties"] == interval
+    assert json.dumps(state["content"]) in prompt
+
+
 def test_sophia_voice_carries_multiple_mentions_and_dated_state_without_storage_keys() -> (
     None
 ):

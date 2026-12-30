@@ -2,6 +2,8 @@
 
 import builtins
 import runpy
+import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -26,6 +28,34 @@ def test_service_import_does_not_load_local_models(monkeypatch):
 
     monkeypatch.setattr(builtins, "__import__", guarded_import)
     runpy.run_path(services.__file__)
+
+
+@pytest.mark.parametrize(
+    "model, available, module, factory",
+    [
+        ("whisper", "WHISPER_AVAILABLE", "whisper", "load_model"),
+        ("tts", "TTS_AVAILABLE", "TTS.api", "TTS"),
+        ("spacy", "SPACY_AVAILABLE", "spacy", "load"),
+        (
+            "embedding",
+            "SENTENCE_TRANSFORMERS_AVAILABLE",
+            "sentence_transformers",
+            "SentenceTransformer",
+        ),
+    ],
+)
+def test_local_model_loads_on_demand_and_is_reused(
+    monkeypatch, model, available, module, factory
+):
+    load = Mock()
+    monkeypatch.setitem(sys.modules, module, SimpleNamespace(**{factory: load}))
+    monkeypatch.setattr(services, available, True)
+    monkeypatch.setattr(services, f"_{model}_model", None)
+    get_model = getattr(services, f"get_{model}_model")
+
+    assert get_model() is load.return_value
+    assert get_model() is load.return_value
+    load.assert_called_once()
 
 
 @pytest.fixture

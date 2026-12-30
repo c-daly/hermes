@@ -13,6 +13,24 @@ from Redis. It uses `metadata.conversation_id`, then `metadata.session_id`, then
 the request ID to identify the conversation. The provider call and its response
 retain their existing API shape.
 
+With `metadata.sophia_voice=true`, Hermes reads graph context and the latest
+direct Associative Memory (AM) result together, within the existing Redis
+deadline. Configure the same `SOPHIA_MEMORY_LIFE_ID` on both services
+(default `sophia`). An older Sophia can continue to supply graph context
+alone. A missing or invalid AM result leaves valid graph context available.
+
+The model can receive up to three earlier quotations with speaker, time
+and truncation information. These can include earlier assistant replies
+and superseded claims. The caller still supplies the current conversation.
+Hermes does not wait for the current turn to finish processing in Sophia.
+
+To check what actually reached the provider, inspect the prepared messages
+and the `graph_context_read_status`, `am_context_read_status` and
+`am_context_generation` fields. An AM `miss` means no publication was
+available. An `empty` result means a publication arrived without quotes.
+An older result superseded by a later graph turn is marked `stale`.
+Source event identities stay in the delivery record.
+
 Hermes delivers the received user turn, actual provider input (including the
 context generation and injected message), and returned assistant output as
 separate correlated experiences. Background extraction produces a distinct

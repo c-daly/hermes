@@ -542,11 +542,16 @@ def _snapshot_references(
                 continue
             association = item.get("association")
             if isinstance(association, dict):
-                query = association.get("query_event_id")
+                recalled = association.get("relation") == "recollection"
+                query = association.get(
+                    "cue_event_id" if recalled else "query_event_id"
+                )
                 if isinstance(query, str) and query:
                     associations.append(
                         EvidenceReference(
-                            kind="experience", id=query, relation="cached_query"
+                            kind="experience",
+                            id=query,
+                            relation="cached_cue" if recalled else "cached_query",
                         )
                     )
                 evidence = association.get("evidence")

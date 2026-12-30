@@ -264,6 +264,7 @@ async def test_unconfigured_extraction_delivers_correlated_skips(
 
     client, producer, _, builder, _, events = producer_fixture
     monkeypatch.delenv("RELATION_EXTRACTOR", raising=False)
+    monkeypatch.setenv("HERMES_API_KEY", "inspection-test-key")
     monkeypatch.setattr("hermes.proposal_builder.ner_configured", lambda: False)
     monkeypatch.setattr(
         "hermes.proposal_builder.text_embeddings_configured", lambda: False
@@ -272,6 +273,18 @@ async def test_unconfigured_extraction_delivers_correlated_skips(
     response = await client.post("/llm", json={"prompt": USER_TEXT})
     assert response.status_code == 200
     await drain(producer)
+    timeline = await client.get(
+        "/diagnostics/cognition/timeline",
+        headers={"Authorization": "Bearer inspection-test-key"},
+        params={"request_id": response.headers["X-Request-ID"]},
+    )
+    assert timeline.status_code == 200
+    outcomes = [
+        record
+        for record in timeline.json()["records"]
+        if record["outcome"].startswith("extraction_")
+    ]
+    assert len(outcomes) == 2
     for role, text in (("user", USER_TEXT), ("assistant", REPLY)):
         (proposal,) = (
             e
@@ -287,6 +300,13 @@ async def test_unconfigured_extraction_delivers_correlated_skips(
         assert not outcome["payload"]["failures"]
         assert outcome["payload"]["text"] == proposal["payload"]["raw_text"] == text
         assert proposal["event_id"] in outcome["related_event_ids"]
+        (record,) = (r for r in outcomes if r["detail"]["role"] == role)
+        assert record["outcome"] == "extraction_skipped"
+        assert record["detail"]["status"] == "skipped"
+        assert record["detail"]["queue_event_id"] == outcome["id"]
+        assert record["correlation"]["event_id"] == outcome["event_id"]
+        assert record["reason"] == outcome["payload"]["reason"] == "not_configured"
+        assert "text" not in record["detail"]
 
 
 @pytest.mark.asyncio

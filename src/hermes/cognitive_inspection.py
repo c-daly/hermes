@@ -423,7 +423,7 @@ class CognitiveInspection:
                 and envelope.payload.get("stage") == "extraction"
             ):
                 status = envelope.payload.get("status")
-                if status in ("failed", "cancelled", "empty"):
+                if status in ("failed", "cancelled", "empty", "skipped"):
                     self._record(
                         identity.correlation(),
                         f"extraction_{status}",
@@ -435,7 +435,9 @@ class CognitiveInspection:
                             queue_event_id=identity.transport_id,
                             context_generation=identity.generation,
                         ),
-                        reason=envelope.payload.get("error_type"),
+                        reason=envelope.payload.get(
+                            "reason" if status == "skipped" else "error_type"
+                        ),
                     )
         except Exception:
             with self._lock:

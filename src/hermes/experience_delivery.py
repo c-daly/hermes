@@ -519,20 +519,20 @@ class ExperienceProducer:
                 "proposed_edges"
             )
             if failures or empty:
-                status = "failed" if failures else "empty"
+                outcome = {
+                    "status": "failed" if failures else "empty",
+                    "stage": "extraction",
+                    "text": text,
+                    "failures": failures,
+                }
                 if not failures and pipeline.get("status") == "skipped":
-                    status = "skipped"
+                    outcome.update(status="skipped", reason=pipeline.get("reason"))
                 self.emit(
                     turn.envelope(
                         f"{role}-extraction-result",
                         "processing_result",
                         role,
-                        {
-                            "status": status,
-                            "stage": "extraction",
-                            "text": text,
-                            "failures": failures,
-                        },
+                        outcome,
                         occurred_at=now,
                         produced_at=now,
                         related_event_ids=[source_event_id, envelope.event_id],
